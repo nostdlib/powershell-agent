@@ -2,3 +2,4 @@
 /dist/
 /dist-debug/
 master.ps1
+__pycache__/

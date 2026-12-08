@@ -29,12 +29,13 @@ jobs:
         shell: pwsh
         run: ./build.ps1
 
-      - name: Syntax check (Parser::ParseFile — source + both flavors)
+      - name: Syntax check (Parser::ParseFile — every fragment + both flavors)
         shell: pwsh
         run: |
           $tokens = $null
           $errors = $null
-          foreach ($f in @('src/powershell-agent.ps1', 'dist/powershell-agent.ps1', 'dist-debug/powershell-agent.ps1')) {
+          $files = @('src/header.ps1') + @(Get-ChildItem src/parts/*.ps1 | Sort-Object Name | ForEach-Object { $_.FullName }) + @('dist/powershell-agent.ps1', 'dist-debug/powershell-agent.ps1')
+          foreach ($f in $files) {
             [System.Management.Automation.Language.Parser]::ParseFile(
               (Join-Path $PWD $f), [ref]$tokens, [ref]$errors) | Out-Null
             if ($errors -and $errors.Count -gt 0) {
@@ -44,7 +45,17 @@ jobs:
               exit 1
             }
           }
-          Write-Host "syntax OK (source + release + debug)"
+          Write-Host "syntax OK ($($files.Count) files: header, fragments, release, debug)"
+
+      - name: Generated hot loops are current (tools/gen_crypto_hot.py → src/parts/31-crypto-hot.ps1)
+        shell: bash
+        run: |
+          python3 tools/gen_crypto_hot.py 10 "$RUNNER_TEMP/31-crypto-hot.ps1"
+          if ! diff -u "src/parts/31-crypto-hot.ps1" "$RUNNER_TEMP/31-crypto-hot.ps1"; then
+            echo "FAILED: src/parts/31-crypto-hot.ps1 is not what tools/gen_crypto_hot.py emits - regenerate it (never edit the generated file)"
+            exit 1
+          fi
+          echo "generated file is current"
 
       - name: Contract check (what AgentBinaryService.LooksLikePowerShellAgent gates on)
         shell: pwsh
@@ -74,9 +85,13 @@ jobs:
           path: dist-debug/
 
   # ═════════════════════════════════════════════════════════════════════════
-  # Test — Windows PowerShell smoke run (H_URL unset ⇒ no local echo, clean 'fail').
-  # Runs the RELEASE flavor ONLY: the debug flavor pops a blocking MessageBox on
-  # the '[exit] H_URL not set' branch — it would park an unattended runner forever.
+  # Test — the native probes and the vectors on real Windows PowerShell 5.1
+  # (the in-box target host, not pwsh): the ntdll bootstrap, the RFC / NIST crypto
+  # vectors, the identity, the file manager, the console shell, the offline network
+  # checks, and the BUILT agent end to end against a loopback stand-in for the panel's
+  # hub (tests/test-agent.ps1: the command battery, the one re-dial, Exit, a refused
+  # dial). Every probe runs the RELEASE paths (the debug flavor pops blocking
+  # MessageBoxes — it would park an unattended runner forever).
   # ═════════════════════════════════════════════════════════════════════════
 
   test-windows-powershell:
@@ -86,13 +101,41 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { name: release-powershell, path: dist }
-      - name: Test agent (powershell.exe 5.1, H_URL unset)
+
+      - name: Probes and vectors (powershell.exe 5.1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Real Windows PowerShell (the in-box target host), not pwsh.
+          $ps = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+          $failed = @()
+          foreach ($t in @(
+              @{ f = 'tests/test-kernel.ps1';  a = @() },
+              @{ f = 'tests/test-crypto.ps1';  a = @('-NoTiming') },
+              @{ f = 'tests/test-identity.ps1'; a = @() },
+              @{ f = 'tests/test-fs.ps1';      a = @() },
+              @{ f = 'tests/test-shell.ps1';   a = @() },
+              @{ f = 'tests/test-net.ps1';     a = @('-NoNetwork') },
+              @{ f = 'tests/test-agent.ps1';   a = @('-SkipBuild') })) {
+            Write-Host "=== $($t.f)"
+            $out = (& $ps -NoProfile -ExecutionPolicy Bypass -File $t.f @($t.a) 2>&1 | Out-String)
+            Write-Host $out
+            if ($LASTEXITCODE -ne 0 -or $out -notmatch 'CHECKS PASSED') {
+              $failed += $t.f
+              Write-Host "FAILED: $($t.f)"
+            }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "FAILED probes: $($failed -join ', ')"
+            exit 1
+          }
+
+      - name: Smoke run (powershell.exe 5.1, W_URL unset)
         shell: pwsh
         run: |
           Copy-Item dist/powershell-agent.ps1 master.ps1
           Add-Content -Path master.ps1 -Value 'Write-Output ("result: " + (Invoke-Agent))'
-          Remove-Item Env:H_URL -ErrorAction SilentlyContinue
-          # Real Windows PowerShell (the in-box target host), not pwsh.
+          Remove-Item Env:W_URL -ErrorAction SilentlyContinue
           $output = (powershell -NoProfile -ExecutionPolicy Bypass -File master.ps1 2>&1 | Out-String)
           Write-Host $output
           # The agent must be output-clean: exactly one line, the harness's own
