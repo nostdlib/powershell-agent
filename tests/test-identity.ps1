@@ -69,7 +69,7 @@ Assert-Eq (Peb-Env 'PATH') $env:Path 'PATH, a long value, survives the block wal
 Assert-Eq (Reg-ReadString 'SYSTEM\CurrentControlSet\Control\Nls\CodePage' 'OEMCP' 0) ('' + [Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage) 'OEMCP through NtQueryValueKey is the system OEM code page'
 $os = [Environment]::OSVersion.Version
 $mo = MemRd32 $script:peb (Off-Peb 280 164); $mi = MemRd32 $script:peb (Off-Peb 284 168); $bd = MemRdU16 $script:peb (Off-Peb 288 172)
-Write-Host "     PEB version $mo.$mi build $bd (the OS says $($os.Version))"
+Write-Host "     PEB version $mo.$mi build $bd (the OS says $os)"
 
 # ── the header block ──
 $agentCommit = 'deadbee'
