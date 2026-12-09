@@ -16,7 +16,9 @@ The conversation:
   5. expects a Pong carrying "ping!" and the 70,000-byte message echoed back
   6. sends Close(1000) and expects the echo
 
-A "<result-file>.ready" file appears once the listener is up.
+A "<result-file>.ready" file appears once the listener is up and holds the port number:
+pass 0 as the port and the operating system picks a free one (a fixed one can be reserved
+or taken on any given machine).
 """
 import base64
 import hashlib
@@ -90,8 +92,9 @@ def main():
     ls.bind(('127.0.0.1', port))
     ls.listen(1)
     ls.settimeout(60)
+    port = ls.getsockname()[1]                     # the caller may ask for 0 = any free port
     with open(result + '.ready', 'w') as f:
-        f.write('ready')
+        f.write(str(port))
     try:
         conn, _ = ls.accept()
         conn.settimeout(120)

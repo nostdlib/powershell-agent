@@ -7,7 +7,9 @@ It accepts the agent's WebSocket upgrades (plain ws://), checks the identity hea
 sends commands the way the panel builds them ([opcode][corrId u32le][payload]) and checks
 the replies ([status u32][corrId u32][body]). What it saw lands in the report file as JSON
 with an "errors" list - empty means the scenario passed. A "<report-file>.ready" file
-appears once the listener is up.
+appears once the listener is up and holds the port number: pass 0 as the port and the
+operating system picks a free one (a fixed one can be reserved or taken on any given
+machine).
 
 Scenarios:
   commands   the command battery (list / read / hash / shell / unknown opcode), then the
@@ -296,8 +298,9 @@ def main():
     ls.bind(('127.0.0.1', port))
     ls.listen(8)
     ls.settimeout(240)
+    port = ls.getsockname()[1]                     # the caller may ask for 0 = any free port
     with open(report + '.ready', 'w') as f:
-        f.write('ready')
+        f.write(str(port))
     t_listen = time.time()
     try:
         if scenario == 'refuse':

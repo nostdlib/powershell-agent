@@ -158,14 +158,12 @@ if (-not $NoNetwork) {
 if (-not $NoLoopback) {
     # ── WebSocket against the loopback peer the test starts (tests/wspeer.py) ──
     # The peer plays the server's side of a fixed conversation and reports what it saw.
-    $port = 47001
     $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
     $resFile = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-ws-' + [Guid]::NewGuid().ToString('N') + '.json')
-    $peer = Start-Process -FilePath 'python' -ArgumentList @('-I', ('"' + (Join-Path $dir 'wspeer.py') + '"'), $port, ('"' + $resFile + '"')) -PassThru -WindowStyle Hidden
+    $peer = Start-LoopbackPeer (Join-Path $dir 'wspeer.py') $resFile @($resFile) 15
+    $port = $peer.port
+    Assert-True ($port -gt 0) "the loopback WebSocket peer is listening (port $port)"
     try {
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        while (-not [IO.File]::Exists($resFile + '.ready') -and $sw.ElapsedMilliseconds -lt 15000) { Start-Sleep -Milliseconds 100 }
-        Assert-True ([IO.File]::Exists($resFile + '.ready')) 'the loopback WebSocket peer is listening'
         $w = Ws-Open "ws://127.0.0.1:$port/abc" "X-Device-Id: 11111111-2222-3333-4444-555555555555`r`n"
         Assert-True ($w -ne $null) 'WebSocket opening handshake'
         $c = $w.c
@@ -179,17 +177,17 @@ if (-not $NoLoopback) {
         $m = Ws-Read $c
         Ws-Close $w
         Assert-True ($m -eq $null -and $c.err -eq 'closed') 'Close frame echoed, connection over'
-        $null = $peer.WaitForExit(15000)
+        $null = $peer.proc.WaitForExit(15000)
         Assert-True ([IO.File]::Exists($resFile)) 'the peer wrote its report'
         $res = [IO.File]::ReadAllText($resFile) | ConvertFrom-Json
         $saw = @($res.errors) -join '; '
         Assert-True ($saw -eq '') ('the peer saw the conversation it expected: ' + $saw)
         $saw = 'method ' + $res.method + ' ' + $res.version + ', path ' + $res.path + ', device ' + $res.device + ', host ' + $res.host + ', origin ' + $res.origin + ', pong ' + $res.pong + ', echo ' + $res.m2len + ', close ' + $res.close
-        Assert-True ($res.method -eq 'GET' -and $res.version -eq 'HTTP/1.1' -and $res.path -eq '/abc' -and $res.device -eq '11111111-2222-3333-4444-555555555555' -and $res.host -eq '127.0.0.1:47001' -and $res.origin -eq 'http://127.0.0.1') ('the upgrade carried the path, the identity header, Host and Origin: ' + $saw)
+        Assert-True ($res.method -eq 'GET' -and $res.version -eq 'HTTP/1.1' -and $res.path -eq '/abc' -and $res.device -eq '11111111-2222-3333-4444-555555555555' -and $res.host -eq "127.0.0.1:$port" -and $res.origin -eq 'http://127.0.0.1') ('the upgrade carried the path, the identity header, Host and Origin: ' + $saw)
         Assert-True ($res.m1 -eq 'hello' -and $res.pong -eq '10:ping!' -and $res.m2same -and $res.close -eq '8:03e8') ('frames: ' + $saw)
     } finally {
-        if (-not $peer.HasExited) { $peer.Kill() }
-        Remove-Item $resFile, ($resFile + '.ready') -ErrorAction SilentlyContinue
+        Stop-LoopbackPeer $peer
+        Remove-Item $resFile -ErrorAction SilentlyContinue
     }
 }
 Write-Host 'ALL NET CHECKS PASSED'

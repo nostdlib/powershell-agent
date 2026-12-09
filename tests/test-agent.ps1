@@ -17,7 +17,8 @@ $repo = Split-Path -Parent $PSScriptRoot
 if ($Master -eq '' -and -not $SkipBuild) { $null = & (Join-Path $repo 'build.ps1') }
 $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if ($X86) { $psExe = Join-Path $env:WINDIR 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe' }
-$py = (Get-Command python -ErrorAction Stop).Source
+# The hub peer (tests/hubpeer.py) needs Python on PATH - fail here, before anything is built or run.
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) { throw 'python is not on PATH (tests/hubpeer.py needs it)' }
 $work = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-agent-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Force $work
 
@@ -48,14 +49,12 @@ if ($parseErrors -and $parseErrors.Count -gt 0) {
 Write-Host 'ok   the master parses'
 
 function Run-Scenario([string]$scenario) {
-    $port = 47300 + (Get-Random -Maximum 400)
     $wd = Join-Path $work $scenario
     $null = New-Item -ItemType Directory -Force $wd
     $report = Join-Path $wd 'report.json'
-    $hub = Start-Process -FilePath $py -ArgumentList @('-I', ('"' + (Join-Path $PSScriptRoot 'hubpeer.py') + '"'), $port, ('"' + (Join-Path $wd 'files') + '"'), $scenario, ('"' + $report + '"')) -PassThru -WindowStyle Hidden
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    while (-not ([IO.File]::Exists($report + '.ready')) -and $sw.ElapsedMilliseconds -lt 30000) { Start-Sleep -Milliseconds 100 }
-    Assert-True ([IO.File]::Exists($report + '.ready')) "[$scenario] the hub peer is listening"
+    $hub = Start-LoopbackPeer (Join-Path $PSScriptRoot 'hubpeer.py') $report @((Join-Path $wd 'files'), $scenario, $report) 30 "[$scenario] "
+    $port = $hub.port
+    Write-Host "       hubpeer.py listens on port $port"
     $env:W_URL = "ws://127.0.0.1:$port/"
     $out = ''
     $code = -1
@@ -72,9 +71,10 @@ function Run-Scenario([string]$scenario) {
         Remove-Item Env:W_URL -ErrorAction SilentlyContinue
         $ErrorActionPreference = 'Stop'
     }
-    if (-not $hub.WaitForExit(150000)) { $hub.Kill() }
+    if (-not $hub.proc.WaitForExit(150000)) { $hub.proc.Kill() }
     Assert-True ([IO.File]::Exists($report)) "[$scenario] the hub peer wrote its report"
     $rep = [IO.File]::ReadAllText($report) | ConvertFrom-Json
+    Stop-LoopbackPeer $hub
     foreach ($l in $rep.log) { Write-Host "       $l" }
     $errs = (@($rep.errors) -join '; ')
     Write-Host "       hub: $($rep.connections) connection(s), first after $($rep.seconds_to_connect) s$(", re-dial after " + $rep.redial_after_s + " s")"
