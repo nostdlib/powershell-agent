@@ -29,23 +29,32 @@ jobs:
         shell: pwsh
         run: ./build.ps1
 
-      - name: Syntax check (Parser::ParseFile — every fragment + both flavors)
+      - name: Syntax check (Parser — the header + every fragment + both flavors)
         shell: pwsh
         run: |
+          # Every text is read as UTF-8 and parsed from the string: src/header.ps1 opens
+          # Invoke-Agent and never closes it (build.ps1 appends the brace), so it is parsed
+          # WITH that brace; each fragment parses on its own, each built flavor whole.
           $tokens = $null
           $errors = $null
-          $files = @('src/header.ps1') + @(Get-ChildItem src/parts/*.ps1 | Sort-Object Name | ForEach-Object { $_.FullName }) + @('dist/powershell-agent.ps1', 'dist-debug/powershell-agent.ps1')
-          foreach ($f in $files) {
-            [System.Management.Automation.Language.Parser]::ParseFile(
-              (Join-Path $PWD $f), [ref]$tokens, [ref]$errors) | Out-Null
+          $texts = [ordered]@{
+            'src/header.ps1 (+ the closing brace build.ps1 appends)' = ([IO.File]::ReadAllText((Join-Path $PWD 'src/header.ps1')) + "`n}")
+          }
+          $files = @(Get-ChildItem src/parts/*.ps1 | Sort-Object Name | ForEach-Object { 'src/parts/' + $_.Name }) +
+            @('dist/powershell-agent.ps1', 'dist-debug/powershell-agent.ps1')
+          foreach ($f in $files) { $texts[$f] = [IO.File]::ReadAllText((Join-Path $PWD $f)) }
+          $broken = 0
+          foreach ($f in $texts.Keys) {
+            [System.Management.Automation.Language.Parser]::ParseInput($texts[$f], [ref]$tokens, [ref]$errors) | Out-Null
             if ($errors -and $errors.Count -gt 0) {
-              $errors | ForEach-Object {
+              $broken++
+              $errors | Select-Object -First 5 | ForEach-Object {
                 Write-Host ("PARSE ERROR {0} line {1}: {2}" -f $f, $_.Extent.StartLineNumber, $_.Message)
               }
-              exit 1
             }
           }
-          Write-Host "syntax OK ($($files.Count) files: header, fragments, release, debug)"
+          if ($broken -gt 0) { exit 1 }
+          Write-Host "syntax OK ($($texts.Count) texts: the header + its brace, $($files.Count - 2) fragments, release, debug)"
 
       - name: Generated hot loops are current (tools/gen_crypto_hot.py → src/parts/31-crypto-hot.ps1)
         shell: bash
