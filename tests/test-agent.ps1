@@ -6,6 +6,9 @@
 #             agent ends on its own with the one output line 'result: fail'
 #   exit      an Exit command: acknowledged, then the process ends (no output at all)
 #   refuse    the upgrade answered with a 404: the agent gives up at once ('result: fail')
+#   handover  one UpgradeNative whose image is two bytes that loop forever: the agent must
+#             answer status 0 and hand its thread to it - nothing answers afterwards, so
+#             the test ends the process itself (it would never end on its own)
 #   -Master <path>  run another agent text instead of dist/powershell-agent.ps1 (a file that
 #                   already holds `function Invoke-Agent { ... }`) - the way to prove an
 #                   OBFUSCATED build (the C2 panel's shipped form) still behaves
@@ -82,6 +85,54 @@ function Run-Scenario([string]$scenario) {
     return @{ out = $out.Trim(); code = $code; rep = $rep }
 }
 
+# The hand-over scenario. The agent process is started directly instead of through the
+# pipeline: after the upgrade its thread never comes back, so nothing would ever end it -
+# the hub peer's report ends the scenario and the process is ended here. Only the process
+# this test started is touched.
+function Run-Handover {
+    $wd = Join-Path $work 'handover'
+    $null = New-Item -ItemType Directory -Force $wd
+    $report = Join-Path $wd 'report.json'
+    $hub = Start-LoopbackPeer (Join-Path $PSScriptRoot 'hubpeer.py') $report @((Join-Path $wd 'files'), 'handover', $report) 30 '[handover] '
+    Write-Host "       hubpeer.py listens on port $($hub.port)"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psExe
+    $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $master + '"'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $env:W_URL = "ws://127.0.0.1:$($hub.port)/"
+    $ErrorActionPreference = 'Continue'
+    $started = $false
+    try {
+        $started = $proc.Start()
+        # drained as they come: a full pipe would hold the agent back
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        $finished = $hub.proc.WaitForExit(120000)
+        $rep = $null
+        if ($finished -and [IO.File]::Exists($report)) { $rep = [IO.File]::ReadAllText($report) | ConvertFrom-Json }
+        if ($rep) { foreach ($l in $rep.log) { Write-Host "       $l" } }
+        $alive = -not $proc.HasExited
+        if ($alive) { $proc.Kill(); $null = $proc.WaitForExit(10000) }
+        if (-not $finished) { throw 'FAIL: [handover] the hub peer did not finish within 120 s' }
+        Assert-True ([bool]$rep) '[handover] the hub peer wrote its report'
+        Assert-True $alive '[handover] the agent process is still alive after the upgrade - the staged image holds its thread (it never returns)'
+        Assert-Eq (@($rep.errors) -join '; ') '' '[handover] the hub saw what it expected'
+        Assert-Eq $stdout.Result.Trim() '' '[handover] the release agent printed nothing on stdout'
+        Assert-Eq $stderr.Result.Trim() '' '[handover] the release agent printed nothing on stderr'
+        Write-Host "       hub: $($rep.connections) connection(s), first after $($rep.seconds_to_connect) s"
+    } finally {
+        if ($started -and -not $proc.HasExited) { try { $proc.Kill() } catch { }; try { $null = $proc.WaitForExit(10000) } catch { } }
+        Remove-Item Env:W_URL -ErrorAction SilentlyContinue
+        Stop-LoopbackPeer $hub
+        $ErrorActionPreference = 'Stop'
+    }
+}
+
 try {
     $r = Run-Scenario 'commands'
     Assert-Eq $r.rep.connections 2 "[commands] exactly one re-dial after the server closed the socket"
@@ -92,6 +143,7 @@ try {
     $r = Run-Scenario 'refuse'
     Assert-Eq $r.rep.connections 1 '[refuse] a refused first dial is final: no second dial'
     Assert-Eq $r.out 'result: fail' "[refuse] the agent ends with 'result: fail'"
+    Run-Handover
 } finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }

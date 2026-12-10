@@ -13,6 +13,41 @@ function Read-WStr([IntPtr]$p, [int]$max) {
     while ($n -lt $max -and ($b[$n] -ne 0 -or $b[$n + 1] -ne 0)) { $n = $n + 2 }
     return (S16 $b 0 $n)
 }
+# Test-side stand-ins for two helpers the agent itself no longer carries (a function nothing
+# in a flavor calls does not ship): a NUL-terminated UTF-16LE string in unmanaged memory, and
+# a committed+reserved block through NtAllocateVirtualMemory - the shape the 0x0C arm stages
+# its image with, which Nt-Free then releases.
+function Test-WStr([string]$s) {
+    $b = U16 $s
+    $p = MemAlloc ($b.Length + 2)
+    MemWrBytes $p 0 $b
+    MemWr16 $p $b.Length 0
+    return $p
+}
+function Test-VirtualAlloc([uint64]$size, [uint32]$prot) {
+    $base = New-Object 'byte[]' $ptrSize
+    $sz = New-Object 'byte[]' $ptrSize
+    CopyBytes (U64Bytes $size) 0 $sz 0 $ptrSize
+    $st = [int](Nc $K.avm @([IntPtr](-1), [byte[]]$base, [IntPtr]::Zero, [byte[]]$sz, [uint32]12288, [uint32]$prot))
+    if ($st -lt 0) { return [IntPtr]::Zero }
+    return (RdPtr $base 0)
+}
+# The State word NtQueryVirtualMemory reports for an address (MEM_COMMIT = 0x1000, MEM_FREE = 0x10000).
+function Test-MemState([IntPtr]$p) {
+    $mbi = New-Object 'byte[]' 64
+    $oRegion = 24; $oState = 32; $oProtect = 36; $oType = 40
+    if (-not $is64) {
+        $oRegion = 12; $oState = 16; $oProtect = 20; $oType = 24
+        $st0 = [int](Nc $K.qvm @([IntPtr](-1), [IntPtr]65536, 0, [byte[]]$mbi, [uint32]64, [IntPtr]::Zero))
+        if ($st0 -ge 0) {
+            $sb = RdU32 $mbi 20
+            if ($sb -eq [uint32]4096 -or $sb -eq [uint32]8192 -or $sb -eq [uint32]65536) { $oRegion = 16; $oState = 20; $oProtect = 24; $oType = 28 }
+        }
+    }
+    $st = [int](Nc $K.qvm @([IntPtr](-1), [IntPtr]$p, 0, [byte[]]$mbi, [uint32]64, [IntPtr]::Zero))
+    if ($st -lt 0) { return 0 }
+    return (RdU32 $mbi $oState)
+}
 foreach ($p in (Get-PartPaths $names)) { . $p }
 
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -63,7 +98,7 @@ try {
     $oa = $blk
     $name = PtrAdd $blk $oaSize
     $keyPath = '\Registry\Machine\SYSTEM\CurrentControlSet\Control\Nls\CodePage'
-    $np = MemWStr $keyPath
+    $np = Test-WStr $keyPath
     $vp = [IntPtr]::Zero
     try {
         $nl = (U16 $keyPath).Length
@@ -78,7 +113,7 @@ try {
         Assert-True ($st -ge 0) ('NtOpenKey(CodePage) succeeds (status 0x{0:X8})' -f $st)
         $key = RdPtr $hk 0
         $vname = PtrAdd $blk ($oaSize + $usSize)
-        $vp = MemWStr 'OEMCP'
+        $vp = Test-WStr 'OEMCP'
         MemWr16 $vname 0 10
         MemWr16 $vname 2 12
         MemWrPtr $vname $ptrSize $vp
@@ -95,11 +130,23 @@ try {
 } finally { MemFree $blk }
 
 # ── RWX + unmanaged alloc round trip ──
-$blk2 = Nt-Alloc 4096 4
-Assert-True ($blk2 -ne [IntPtr]::Zero) 'NtAllocateVirtualMemory'
+$blk2 = Test-VirtualAlloc 4096 64
+Assert-True ($blk2 -ne [IntPtr]::Zero) 'NtAllocateVirtualMemory (commit + reserve, PAGE_EXECUTE_READWRITE)'
+Assert-True ((Test-MemState $blk2) -eq 4096) 'the block is committed before the release'
 MemWrBytes $blk2 0 ([byte[]](1, 2, 3, 4))
 $rb = New-Object 'byte[]' 4
 MemRdBytes $blk2 $rb 4
 Assert-True ($rb[0] -eq 1 -and $rb[3] -eq 4) 'write/read through Marshal on allocated memory'
-Nt-Free $blk2
+# NtFreeVirtualMemory has two arities by build (with ZeroBits before 24H2, without from it on).
+# The one this build does not take answers an error and leaves the block committed - which is
+# what lets Nt-Free try the other.
+$modern = (MemRdU16 $script:peb (Off-Peb 288 172)) -ge 26100
+$bOther = New-Object 'byte[]' $ptrSize; $zOther = New-Object 'byte[]' $ptrSize
+CopyBytes (U64Bytes (PtrToU64 $blk2)) 0 $bOther 0 $ptrSize
+if ($modern) { $stOther = [int](Nc $K.fvm5 @([IntPtr](-1), [byte[]]$bOther, [IntPtr]::Zero, [byte[]]$zOther, [uint32]32768)) }
+else { $stOther = [int](Nc $K.fvm4 @([IntPtr](-1), [byte[]]$bOther, [byte[]]$zOther, [uint32]32768)) }
+Assert-True ($stOther -lt 0 -and (Test-MemState $blk2) -eq 4096) ('the other arity of NtFreeVirtualMemory fails and leaves the block committed (0x{0:X8})' -f $stOther)
+$stFree = Nt-Free $blk2
+Assert-True ($stFree -ge 0) ('Nt-Free answers a success status (0x{0:X8})' -f $stFree)
+Assert-True ((Test-MemState $blk2) -eq 65536) 'Nt-Free releases the block (the address reads MEM_FREE afterwards)'
 Write-Host 'ALL KERNEL CHECKS PASSED'

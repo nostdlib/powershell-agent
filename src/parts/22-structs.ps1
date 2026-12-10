@@ -50,7 +50,6 @@
     # Big-endian integers over byte[] - the order of TLS, HTTP length fields and DNS.
     function Rd16BE([byte[]]$b, [int]$o) { return [uint32](([uint32]$b[$o] * [uint32]256) + [uint32]$b[($o + 1)]) }
     function Rd24BE([byte[]]$b, [int]$o) { return [uint32](((Rd16BE $b $o) * [uint32]256) + [uint32]$b[($o + 2)]) }
-    function Rd32BE([byte[]]$b, [int]$o) { return [uint32](((Rd24BE $b $o) * [uint32]256) + [uint32]$b[($o + 3)]) }
     function Rd64BE([byte[]]$b, [int]$o) {
         $v = [uint64]0
         $i = 0
@@ -59,7 +58,6 @@
     }
     function Wr16BE([byte[]]$b, [int]$o, [uint32]$v) { $t = [BitConverter]::GetBytes([uint16]$v); $b[$o] = $t[1]; $b[($o + 1)] = $t[0] }
     function Wr24BE([byte[]]$b, [int]$o, [uint32]$v) { $b[$o] = [byte]([uint64][Math]::Floor([double]$v / 65536.0)); Wr16BE $b ($o + 1) ($v -band 65535) }
-    function Wr32BE([byte[]]$b, [int]$o, [uint32]$v) { $t = [BitConverter]::GetBytes([uint32]$v); $b[$o] = $t[3]; $b[($o + 1)] = $t[2]; $b[($o + 2)] = $t[1]; $b[($o + 3)] = $t[0] }
     function Wr64BE([byte[]]$b, [int]$o, [uint64]$v) { $t = [BitConverter]::GetBytes([uint64]$v); $i = 0; while ($i -lt 8) { $b[($o + $i)] = $t[(7 - $i)]; $i++ } }
 
     # One array out of a list of arrays, each copied once.

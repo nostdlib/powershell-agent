@@ -17,6 +17,9 @@ Scenarios:
              session id) and, after the second close, end on its own
   exit        one Exit command: the agent must acknowledge and the process must end
   refuse      answer the upgrade with a bare 404: the agent must give up at once
+  handover    one UpgradeNative (0x0C) whose image is two bytes, jmp to itself: the agent must
+             answer status 0 and hand its thread to it - the next command gets no answer
+             (the caller ends the agent process; it never comes back on its own)
 """
 import base64
 import hashlib
@@ -355,6 +358,36 @@ def main():
                 res['seconds_to_connect'] = round(time.time() - t_listen, 1)
                 hub = Hub(errors, conn, time.time())
                 hub.t_last = time.time()
+                if scenario == 'handover':
+                    # The image is two bytes, jmp to itself (EB FE): the thread that enters it
+                    # never comes back. A live agent answers the unknown opcode at once; the
+                    # agent must stage the image, answer status 0, call its entry, and from
+                    # then on answer nothing. An agent that still answers staged the image and
+                    # never called it.
+                    hub = Hub(errors, conn, time.time())
+                    r = hub.call(0x63)
+                    hub.check(r is not None and r[0] == 2, 'before the upgrade the agent answers a command at once (status 2)')
+                    t = time.time()
+                    r = hub.call(0x0C, struct.pack('<I', 2) + b'\xEB\xFE')
+                    hub.check(r is not None and r[0] == 0, 'UpgradeNative: status 0 (the image is staged), %.1f s' % (time.time() - t))
+                    t = time.time()
+                    conn.settimeout(5)
+                    hub.corr += 1
+                    send_frame(conn, 2, cmd(0x63, hub.corr))
+                    try:
+                        m = read_message(conn)
+                        if m is None:
+                            errors.append('the agent closed the socket after its UpgradeNative reply instead of running the staged image')
+                        else:
+                            st = struct.unpack('<I', m[1][:4])[0] if len(m[1]) >= 4 else -1
+                            errors.append('the agent answered a command %.1f s after its UpgradeNative reply (status %d): the staged image was never called' % (time.time() - t, st))
+                    except socket.timeout:
+                        res['log'].append('ok   no answer within 5 s after the UpgradeNative reply: the thread belongs to the staged image')
+                    except (EOFError, OSError) as e:
+                        errors.append('the agent went away after its UpgradeNative reply (%s): the staged image did not get to run' % type(e).__name__)
+                    res['handover'] = True
+                    conn.close()
+                    finish()
                 if scenario == 'commands':
                     battery(hub, workdir)
                     res['log'] = hub.log

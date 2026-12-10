@@ -29,8 +29,6 @@
     function CallStatic($t, $n, $a) { return ,($t.InvokeMember([string]$n, 'InvokeMethod,Public,Static', $null, $null, $a)) }
     function CallInst($o, $n, $a) { return ,($o.GetType().InvokeMember([string]$n, 'InvokeMethod,Public,Instance', $null, $o, $a)) }
     function GetProp($o, $n) { return ,($o.GetType().InvokeMember([string]$n, 'GetProperty,Public,Instance', $null, $o, $null)) }
-    function SetProp($o, $n, $v) { $null = $o.GetType().InvokeMember([string]$n, 'SetProperty,Public,Instance', $null, $o, @($v)) }
-    function GetPropS($t, $n) { return ,($t.InvokeMember([string]$n, 'GetProperty,Public,Static', $null, $null, $null)) }
     function GetFieldS($t, $n) { return ,($t.InvokeMember([string]$n, 'GetField,Public,Static', $null, $null, $null)) }
     # 'Public,Static' -> the enum's boxed value. Enum.Parse is the one string->enum path
     # that works everywhere (System.Enum is mscorlib; the CLR2 DefaultBinder refuses the
@@ -83,12 +81,13 @@
         return $v
     }
 
-    # ── math ─ shifts without operators (PS 2.0 has none) ───────────────────────
-    # Cold-path helpers only: a PowerShell function call costs tens of microseconds, so the
-    # crypto loops inline the same arithmetic. uint64 math is exact while nothing overflows;
-    # a uint64 operand mixed with an int32/int64 literal is converted by PowerShell to a
-    # narrower or floating type - so every constant here carries an explicit cast, and a
-    # quotient that may be fractional goes through [double] before Floor.
+    # ── math ─ no shift operators (PS 2.0 has none) ─────────────────────────────
+    # The crypto layers shift by multiplying and dividing by the powers of two below, and
+    # inline that arithmetic: a PowerShell function call costs tens of microseconds. uint64
+    # math is exact while nothing overflows; a uint64 operand mixed with an int32/int64
+    # literal is converted by PowerShell to a narrower or floating type - so every constant
+    # here carries an explicit cast, and a quotient that may be fractional goes through
+    # [double] before Floor.
     $M32 = [uint64]4294967295
     $M16 = [uint64]65535
     $M8 = [uint64]255
@@ -99,13 +98,3 @@
         if ($pi -lt 63) { $pp = $pp * [uint64]2 }
     }
     function FloorD($x) { return [uint64][Math]::Floor([double]$x) }
-    # v >> n for any 64-bit v, 0 <= n < 64 (exact: the high half splits off first).
-    function ShR([uint64]$v, [int]$n) {
-        $hi = [uint64](($v -band [uint64]18446744069414584320) / [uint64]4294967296)
-        if ($n -eq 0) { return $v }
-        if ($n -ge 32) { return (FloorD ($hi / $pow2[($n - 32)])) }
-        $lo = FloorD (($v -band $M32) / $pow2[$n])
-        return [uint64](($hi * $pow2[(32 - $n)]) + $lo)
-    }
-    # v << n; the caller guarantees the product stays below 2^64 (a silent float otherwise).
-    function ShL([uint64]$v, [int]$n) { return ($v * $pow2[$n]) }

@@ -52,7 +52,15 @@
                 $entry = $script:injectEntry
                 $script:injectEntry = [IntPtr]::Zero
                 Dbg '[0x0C] injected' ('handing this thread to the PIC agent at ' + $entry) #dbg
-                try { Invoke-InjectEntry $entry } catch { Dbg '[0x0C] entry returned' $_.Exception.Message } #dbg
+                # The hand-off is live code on a line of its own: a #dbg line exists only in
+                # the debug flavor (build.ps1 drops it from the release), so the call must
+                # never share one. While the injected agent lives it never returns.
+                $entryFault = $null
+                try { Invoke-InjectEntry $entry } catch { $entryFault = $_ }
+                # Here only when the injected agent did not take the thread: the staged image
+                # is released and this process goes on being the PowerShell agent.
+                try { $null = Nt-Free $entry } catch { }
+                if ($entryFault) { Dbg '[0x0C] entry returned' $entryFault.Exception.Message } #dbg
             }
         }
         try { Ws-Close $w } catch { }
