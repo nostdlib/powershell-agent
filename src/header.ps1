@@ -52,8 +52,9 @@
 #   - Names of cmdlets and aliases are never reused ($Cat, $Get-Random...): an alias wins.
 #   - ULONG parameters are 32-bit in every native signature; pointer-sized fields are read
 #     at the process width; IO_STATUS_BLOCK is 16 bytes on x64 and 8 on x86. One export
-#     changes arity by build: NtFreeVirtualMemory takes no ZeroBits from Windows 11 24H2
-#     (build 26100) on - Nt-Free reads the build and tries both shapes.
+#     takes two shapes by build, NtFreeVirtualMemory - with a ZeroBits slot and, on Server
+#     2022 and newer, without: Nt-Free tries the shape (64-bit without first; 32-bit with,
+#     unless the build is known) and keeps the one that worked.
 #   - Every function is called somewhere: a function no line of the agent calls does not
 #     ship (the host master calls Invoke-Agent, the one exception). A helper a test alone
 #     needs lives in the test.

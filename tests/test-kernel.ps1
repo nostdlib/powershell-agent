@@ -32,6 +32,15 @@ function Test-VirtualAlloc([uint64]$size, [uint32]$prot) {
     if ($st -lt 0) { return [IntPtr]::Zero }
     return (RdPtr $base 0)
 }
+# One NtFreeVirtualMemory call in one shape - the raw syscall, not the agent's Nt-Free:
+# without the ZeroBits slot ($noZero), or with it.
+function Test-FreeShape([IntPtr]$p, [bool]$noZero) {
+    $base = New-Object 'byte[]' $ptrSize
+    $sz = New-Object 'byte[]' $ptrSize
+    CopyBytes (U64Bytes (PtrToU64 $p)) 0 $base 0 $ptrSize
+    if ($noZero) { return [int](Nc $K.fvm4 @([IntPtr](-1), [byte[]]$base, [byte[]]$sz, [uint32]32768)) }
+    return [int](Nc $K.fvm5 @([IntPtr](-1), [byte[]]$base, [IntPtr]::Zero, [byte[]]$sz, [uint32]32768))
+}
 # The State word NtQueryVirtualMemory reports for an address (MEM_COMMIT = 0x1000, MEM_FREE = 0x10000).
 function Test-MemState([IntPtr]$p) {
     $mbi = New-Object 'byte[]' 64
@@ -137,15 +146,36 @@ MemWrBytes $blk2 0 ([byte[]](1, 2, 3, 4))
 $rb = New-Object 'byte[]' 4
 MemRdBytes $blk2 $rb 4
 Assert-True ($rb[0] -eq 1 -and $rb[3] -eq 4) 'write/read through Marshal on allocated memory'
-# NtFreeVirtualMemory has two arities by build (with ZeroBits before 24H2, without from it on).
-# The one this build does not take answers an error and leaves the block committed - which is
-# what lets Nt-Free try the other.
-$modern = (MemRdU16 $script:peb (Off-Peb 288 172)) -ge 26100
-$bOther = New-Object 'byte[]' $ptrSize; $zOther = New-Object 'byte[]' $ptrSize
-CopyBytes (U64Bytes (PtrToU64 $blk2)) 0 $bOther 0 $ptrSize
-if ($modern) { $stOther = [int](Nc $K.fvm5 @([IntPtr](-1), [byte[]]$bOther, [IntPtr]::Zero, [byte[]]$zOther, [uint32]32768)) }
-else { $stOther = [int](Nc $K.fvm4 @([IntPtr](-1), [byte[]]$bOther, [byte[]]$zOther, [uint32]32768)) }
-Assert-True ($stOther -lt 0 -and (Test-MemState $blk2) -eq 4096) ('the other arity of NtFreeVirtualMemory fails and leaves the block committed (0x{0:X8})' -f $stOther)
+# NtFreeVirtualMemory takes two shapes by build - (handle, &base, &size, MEM_RELEASE) and, with
+# a ZeroBits slot before the size, (handle, &base, 0, &size, MEM_RELEASE). Which one a build
+# takes is observed here, never assumed from its number: on a fresh block the shape the agent
+# tries first is called, and when the build does not take it, it must answer an error and leave
+# the block committed - which is what lets Nt-Free go on to the other one. (64-bit tries the
+# shape without ZeroBits first; 32-bit the one with it unless the build is known to take the
+# other - on 32-bit only that wrong call is known to be harmless, so it is the only one made.)
+$build = MemRdU16 $script:peb (Off-Peb 288 172)
+$probe = Test-VirtualAlloc 4096 64
+$noZeroFirst = $is64
+if (-not $is64) { $noZeroFirst = $build -ge 20348 }
+$usedNoZero = $noZeroFirst
+$st = Test-FreeShape $probe $noZeroFirst
+if ($st -lt 0) {
+    Assert-True ((Test-MemState $probe) -eq 4096) ('the shape this build does not take answers an error and leaves the block committed (0x{0:X8})' -f $st)
+    $usedNoZero = -not $noZeroFirst
+    $st = Test-FreeShape $probe $usedNoZero
+}
+Assert-True ($st -ge 0) ('NtFreeVirtualMemory releases the block (0x{0:X8})' -f $st)
+Assert-True ((Test-MemState $probe) -eq 65536) 'the address reads MEM_FREE afterwards'
+$bits = '32'; if ($is64) { $bits = '64' }
+$shape = 'with'; if ($usedNoZero) { $shape = 'without' }
+Write-Host ("NtFreeVirtualMemory on build {0} ({1}-bit): the shape {2} ZeroBits" -f $build, $bits, $shape)
+if ($is64) {
+    # A wrong shape is harmless on both sides on 64-bit: the shape this build does not take,
+    # on a fresh block - an error, nothing released.
+    $other = Test-VirtualAlloc 4096 64
+    $stOther = Test-FreeShape $other (-not $usedNoZero)
+    Assert-True ($stOther -lt 0 -and (Test-MemState $other) -eq 4096) ('the other shape answers an error and leaves the block committed (0x{0:X8})' -f $stOther)
+}
 $stFree = Nt-Free $blk2
 Assert-True ($stFree -ge 0) ('Nt-Free answers a success status (0x{0:X8})' -f $stFree)
 Assert-True ((Test-MemState $blk2) -eq 65536) 'Nt-Free releases the block (the address reads MEM_FREE afterwards)'

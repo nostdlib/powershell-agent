@@ -25,6 +25,9 @@
     $script:peb = [IntPtr]::Zero
     $script:params = [IntPtr]::Zero
     $script:rwx = [IntPtr]::Zero
+    # The NtFreeVirtualMemory shape that worked on this build ($true = without ZeroBits),
+    # $null until the first release.
+    $script:freeNoZero = $null
     $exports = @{}
     $K = @{}
     $delTypes = @{}
@@ -298,21 +301,33 @@
     function Nt-Close([IntPtr]$h) { if ($h -ne [IntPtr]::Zero -and $h -ne [IntPtr](-1)) { $null = Nc $K.close @([IntPtr]$h) } }
     # Releases a block NtAllocateVirtualMemory committed (MEM_RELEASE, so the size is 0):
     # the image a native upgrade staged when the injected agent did not take the thread.
-    # Returns the NTSTATUS. NtFreeVirtualMemory lost its ZeroBits parameter in Windows 11 24H2
-    # (build 26100): the build picks the arity, and a failed first arity is retried as the
-    # other one - the wrong arity answers an error and touches nothing.
+    # Returns the NTSTATUS. NtFreeVirtualMemory takes two shapes by build - a ZeroBits slot
+    # before the size, and none: Server 2022 (build 20348) and newer take the one without, and
+    # where the change lies below that is not pinned down. So the shape is tried, never
+    # assumed - a shape the build does not take answers an error and touches nothing - and
+    # the shape that worked is kept.
+    # 64-bit tries the shape without ZeroBits first: the arguments ride in registers there,
+    # so a wrong shape is harmless whichever side it is on. 32-bit passes them on a stack the
+    # syscall pops itself, so it tries the shape WITH ZeroBits first unless the build is known
+    # to take the other: the one wrong call it can make is that one.
     function Nt-Free([IntPtr]$p) {
+        if ($script:freeNoZero -ne $null) { return (Nt-FreeShape $p $script:freeNoZero) }
+        $noZeroFirst = $is64
+        if (-not $is64) { $noZeroFirst = (MemRdU16 $script:peb (Off-Peb 288 172)) -ge 20348 }
         $st = -1
-        $modernFirst = (MemRdU16 $script:peb (Off-Peb 288 172)) -ge 26100
-        foreach ($modern in @($modernFirst, (-not $modernFirst))) {
-            $base = New-Object 'byte[]' $ptrSize
-            $sz = New-Object 'byte[]' $ptrSize
-            CopyBytes (U64Bytes (PtrToU64 $p)) 0 $base 0 $ptrSize
-            if ($modern) { $st = [int](Nc $K.fvm4 @([IntPtr](-1), [byte[]]$base, [byte[]]$sz, [uint32]32768)) }
-            else { $st = [int](Nc $K.fvm5 @([IntPtr](-1), [byte[]]$base, [IntPtr]::Zero, [byte[]]$sz, [uint32]32768)) }
-            if ($st -ge 0) { return $st }
+        foreach ($noZero in @($noZeroFirst, (-not $noZeroFirst))) {
+            $st = Nt-FreeShape $p $noZero
+            if ($st -ge 0) { $script:freeNoZero = $noZero; return $st }
         }
         return $st
+    }
+    # One NtFreeVirtualMemory call in one shape: without the ZeroBits slot, or with it.
+    function Nt-FreeShape([IntPtr]$p, [bool]$noZero) {
+        $base = New-Object 'byte[]' $ptrSize
+        $sz = New-Object 'byte[]' $ptrSize
+        CopyBytes (U64Bytes (PtrToU64 $p)) 0 $base 0 $ptrSize
+        if ($noZero) { return [int](Nc $K.fvm4 @([IntPtr](-1), [byte[]]$base, [byte[]]$sz, [uint32]32768)) }
+        return [int](Nc $K.fvm5 @([IntPtr](-1), [byte[]]$base, [IntPtr]::Zero, [byte[]]$sz, [uint32]32768))
     }
     # Binds every ntdll export the agent uses. Alias → export name (the number is the
     # export-name hash, seed 77777):
