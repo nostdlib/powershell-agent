@@ -15,7 +15,8 @@
 #
 # THE LAYERS (src/parts, concatenated in file-name order by build.ps1):
 #   10-prelude     reflection layer (every .NET type and member name is a string literal),
-#                  encoders, arithmetic shifts (PS 2.0 has no operators)
+#                  encoders, the arithmetic constants the crypto layers shift with
+#                  (PS 2.0 has no shift operators)
 #   12-debug       the debug flavor's console writer and popup - #dbg lines only
 #   20-kernel      the native layer: ntdll base from Process.Modules, exports by name
 #                  hash, an RWX page, the TEB stub, the PEB, the emitted delegate types
@@ -50,10 +51,18 @@
 #     $PSScriptRoot. Variable names are case-insensitive ($k would clobber $K).
 #   - Names of cmdlets and aliases are never reused ($Cat, $Get-Random...): an alias wins.
 #   - ULONG parameters are 32-bit in every native signature; pointer-sized fields are read
-#     at the process width; IO_STATUS_BLOCK is 16 bytes on x64 and 8 on x86.
+#     at the process width; IO_STATUS_BLOCK is 16 bytes on x64 and 8 on x86. One export
+#     changes arity by build: NtFreeVirtualMemory takes no ZeroBits from Windows 11 24H2
+#     (build 26100) on - Nt-Free reads the build and tries both shapes.
+#   - Every function is called somewhere: a function no line of the agent calls does not
+#     ship (the host master calls Invoke-Agent, the one exception). A helper a test alone
+#     needs lives in the test.
 #
 # DEBUG FLAVOR: any source line ending in a #dbg comment exists ONLY in the debug build
 # (dist-debug/: a topmost popup per milestone, the same lines on stdout - hand debugging
 # only, CI publishes it to the rolling 'debug' tag). build.ps1 drops every tagged line
-# from the release build (dist/: zero diagnostics, the rolling 'release' tag).
+# from the release build (dist/: zero diagnostics, the rolling 'release' tag). The tag is
+# debug-only BY THE LINE: outside the debug voices' own part a tagged line holds nothing
+# but a Dbg / Con call (an `if` may wrap it) - live code sharing the tag would leave the
+# release without it, so build.ps1 refuses the line.
 function Invoke-Agent {

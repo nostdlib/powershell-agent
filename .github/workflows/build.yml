@@ -14,8 +14,9 @@ concurrency:
 jobs:
   # ═════════════════════════════════════════════════════════════════════════
   # Build — flavor split (build.ps1: #dbg-tagged lines → debug flavor only) +
-  # parse/contract checks on BOTH flavors + the release-only zero-diagnostics
-  # gate (build.ps1 throws).
+  # parse/contract checks on BOTH flavors, the tagged-line and the
+  # every-function-called gates, and the release-only zero-diagnostics gate
+  # (build.ps1 throws).
   # ═════════════════════════════════════════════════════════════════════════
   build:
     runs-on: ubuntu-24.04
@@ -99,8 +100,9 @@ jobs:
   # vectors, the identity, the file manager, the console shell, the offline network
   # checks, and the BUILT agent end to end against a loopback stand-in for the panel's
   # hub (tests/test-agent.ps1: the command battery, the one re-dial, Exit, a refused
-  # dial). Every probe runs the RELEASE paths (the debug flavor pops blocking
-  # MessageBoxes — it would park an unattended runner forever).
+  # dial, and the 0x0C hand-over — a two-byte staged image takes the thread). Every
+  # probe runs the RELEASE paths (the debug flavor pops blocking MessageBoxes — it would
+  # park an unattended runner forever).
   # ═════════════════════════════════════════════════════════════════════════
 
   test-windows-powershell:

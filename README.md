@@ -108,7 +108,7 @@ Spoken over one WebSocket connection (API 1):
 | `0x08` `0x09` | GetDisplays / GetScreenshot | Not supported: status 2. |
 | `0x0A` | Exit | Acknowledged with status 0, then the process ends. |
 | `0x0B` | UpgradeNetFramework | Re-arms the process in place with the C# HTTP-beacon agent. Payload (latin-1 text after the opcode): `!d=`/`!e=` control lines, `NAME=value` env-var lines, a blank line, then `stage1b64\nblobB64`. The agent pins `COMPLUS_Version` itself first (v2.0.50727 on Win7, else v4.0.30319 — the same OS rule the other agents use), applies the env lines, optionally deserializes the stage-1 blob, then deserializes the main gadget blob (plain drive, or script-driven delegate chain when `!d=1` + entry via `!e=`; the delegate's null argument is a one-element `object[]` — the marshaling of the JScript arm's `undefined`). Replies `0` = chain returned, `1` = failed. When the successor takes the thread for good, nothing after the chain runs and no reply is sent. |
-| `0x0C` | UpgradeNative | Re-arms the process in place with the PIC WebSocket agent. Payload: `[binLen u32le][PIC][NAME=value lines]` — the bytes ride the command. The agent sets the variables (`W_URL` among them), copies the image into RWX memory, writes the injector's parameter block to the TEB, **replies status 0 first**, then hands the thread to the image's entry (`int entry(ulong injectorVersion)`). While the injected agent lives the call never returns; if it returns, this process goes on being the PowerShell agent. `1` = nothing was staged (no or short payload, an unusable image size, a variable that could not be set). |
+| `0x0C` | UpgradeNative | Re-arms the process in place with the PIC WebSocket agent. Payload: `[binLen u32le][PIC][NAME=value lines]` — the bytes ride the command. The agent sets the variables (`W_URL` among them), copies the image into RWX memory, writes the injector's parameter block to the TEB, **replies status 0 first**, then hands the thread to the image's entry (`int entry(ulong injectorVersion)`). While the injected agent lives the call never returns; if it returns, the staged image is released and this process goes on being the PowerShell agent. `1` = nothing was staged (no or short payload, an unusable image size, a variable that could not be set). |
 | other | unknown | Replies `2`. |
 
 ## Lifecycle
@@ -122,10 +122,18 @@ Spoken over one WebSocket connection (API 1):
 ## Build, flavors, debug
 
 PowerShell has no preprocessor, so the flavor split is a **line tag**: any source line ending in a
-`#dbg` comment exists only in the debug build. [`build.ps1`](build.ps1) assembles the fragments,
-splits the flavors and gates the result (both flavors must parse, carry the fetch-contract
-needle exactly once and keep `W_URL`; the release flavor must carry zero debug surface and none
-of the surfaces this agent exists to drop — the build fails loudly otherwise):
+`#dbg` comment exists only in the debug build. The tag is debug-only **by the line**: it takes
+the whole line with it, so outside the debug voices' own part (`12-debug.ps1`) a tagged line holds
+nothing but a `Dbg` / `Con` call — live code sharing the tag would leave the release build
+without it. [`build.ps1`](build.ps1) assembles the fragments, splits the flavors and gates the
+result (the build fails loudly otherwise):
+
+- both flavors parse, carry the fetch-contract needle exactly once and keep `W_URL`;
+- a tagged line outside the debug voices' part is a comment or a bare voice call (`if` may wrap it);
+- every function a flavor defines is called in that flavor — `Invoke-Agent`, which the host master
+  calls, is the one exception; a function nothing calls does not ship, and one only the debug flavor
+  calls is live code a tagged line took from the release;
+- the release flavor carries zero debug surface and none of the surfaces this agent exists to drop.
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 [-Commit <revision>]
@@ -160,7 +168,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-agent.ps1       #
 
 `hubpeer.py` is a loopback stand-in for the panel's agent hub (stdlib Python): it checks the
 upgrade and the identity headers, drives the command battery, closes the socket twice (one
-re-dial, then `'fail'`), sends Exit, and refuses an upgrade. With `W_URL` unset the release
+re-dial, then `'fail'`), sends Exit, refuses an upgrade, and sends one UpgradeNative whose image
+is two bytes that loop forever — the agent must answer status 0 and then nothing: the hand-off
+to the staged image is what the test proves, in both bitnesses. With `W_URL` unset the release
 agent prints exactly `result: fail`:
 
 ```
