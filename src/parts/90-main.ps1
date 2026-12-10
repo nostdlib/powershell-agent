@@ -65,6 +65,7 @@
         }
         try { Ws-Close $w } catch { }
         Shell-CloseAll
+        Fs-ListingCloseAll
         if ($script:exiting) { $result = 'exit'; break }
         if ($redialed) { break }
         $redialed = $true

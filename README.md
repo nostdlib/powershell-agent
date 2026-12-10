@@ -23,7 +23,7 @@ bitnesses. Every construct is .NET 2.0-safe: no shift operators, no `::new()`, n
 | Name resolution | DNS over HTTPS only, against public resolvers reached by IP literal (AAAA, then A). The operating system is never asked for a name. |
 | WebSocket | RFC 6455 client in script, `ws://` or `wss://`. |
 | Identity | The registry (`MachineGuid`), the SMBIOS system UUID, the PEB's environment and version fields — through ntdll. No WMI, no COM. |
-| File manager | `NtQueryDirectoryFile`, `NtReadFile`, a streamed SHA-256. Logical drives only. |
+| File manager | `NtQueryDirectoryFile`, `NtReadFile`, a streamed SHA-256. Logical drives only; a directory too big for one reply is listed page by page. |
 | Shell | A `cmd.exe` on named pipes, started with `NtCreateUserProcess` over a console that has no window; only its two pipe ends are inherited. |
 | Crypto | ChaCha20-Poly1305, SHA-256, HMAC, HKDF and secp256r1 in script (SHA-256 and the CSPRNG from mscorlib). |
 | Exit | `RtlExitUserProcess(0)` — the process ends inside the agent. |
@@ -102,7 +102,7 @@ Spoken over one WebSocket connection (API 1):
 | `0x02` | WriteShell | `[shellId u64][UTF-8 input]`. The text is transcoded to the console's OEM code page. Status 1 for an id that was never opened or has died. |
 | `0x03` | ReadShell | Everything `cmd.exe` wrote since the last read, UTF-8. An idle shell reads as an empty success; a dead one as status 1 (the panel opens a fresh shell). |
 | `0x04` | CloseShell | Terminates the shell and frees its slot. |
-| `0x05` | ListDirectory | `[path UTF-16LE, NUL]`; an empty path lists the roots. Reply `[status][count u32][format u32 = 3][entries]` — the compact listing the panel parses. A failure answers `[status 1][cause u32]` with PIA's platform-independent codes (67 access denied · 68 path not found · 69 device gone · 59 path too long). |
+| `0x05` | ListDirectory | `[path UTF-16LE, NUL][block]`; an empty path lists the roots. The block is PIA's paging: OPEN `[1][maxEntries u32]`, NEXT `[2][cursor u64]`, CLOSE `[3][cursor u64]`. A directory that fits one page — the roots always do — answers `[status][count u32][format u32 = 3][entries]`, the compact listing the panel parses; a larger one arrives page by page, `[status][count][format 4][cursor u64][flags u32][entries]` (flags bit 0 = more follow), each page cut at the entry count asked for (never above 65536), 1 MiB of entries or 5 s of reading, and every NEXT hands the cursor back. At most four listings are open at once (the one read longest ago gives up its slot); CLOSE answers the bare status word, a listing closes with its last page, and the session's end closes them all — so one too big for a reply never has to fit one, and a slow directory never outruns the panel's reply budget. A failure answers `[status 1][cause u32]` with PIA's platform-independent codes (67 access denied · 68 path not found · 69 device gone · 59 path too long · 66 malformed command). |
 | `0x06` | ReadFile | `[count u64][offset u64][path]`. Reply `[status][bytesRead u64][data]`; at most 16 MiB a command. |
 | `0x07` | HashFile | `[count u64][offset u64][path]`. Reply `[status][SHA-256 32 bytes]` of `count` bytes from `offset` — the whole file when count is 0. |
 | `0x08` `0x09` | GetDisplays / GetScreenshot | Not supported: status 2. |
@@ -167,10 +167,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-agent.ps1       #
 ```
 
 `hubpeer.py` is a loopback stand-in for the panel's agent hub (stdlib Python): it checks the
-upgrade and the identity headers, drives the command battery, closes the socket twice (one
-re-dial, then `'fail'`), sends Exit, refuses an upgrade, and sends one UpgradeNative whose image
+upgrade and the identity headers, drives the command battery — listings whole and page by
+page (OPEN, NEXT, CLOSE, a malformed request, a 3000-file directory), read, hash, shell —
+closes the socket twice (one re-dial — the listing the first session left open must be gone —
+then `'fail'`), sends Exit, refuses an upgrade, and sends one UpgradeNative whose image
 is two bytes that loop forever — the agent must answer status 0 and then nothing: the hand-off
-to the staged image is what the test proves, in both bitnesses. With `W_URL` unset the release
+to the staged image is what the test proves, in both bitnesses. `test-fs.ps1` drives the same
+listing requests through the agent's own dispatch against directories it builds. With `W_URL` unset the release
 agent prints exactly `result: fail`:
 
 ```
@@ -186,8 +189,11 @@ about **18 s** where the AAAA answer is usable and about **30 s** where it is no
 IPv6 attempt costs a second lookup before the A one; every later connection (the address is
 remembered) about 9. Record traffic runs near
 **200 KB/s** in each direction. The agent itself comes up in about 1.5 s; a directory listing
-takes tens of milliseconds and a 5 MiB SHA-256 about 30 ms. A loopback `ws://` listener skips
-both handshakes.
+takes tens of milliseconds and a 5 MiB SHA-256 about 30 ms. A directory too big for one reply
+costs about **650 entries a second**, page by page — a page is cut at 5 s of reading, so it
+holds about 3000 entries and the folder reaches the panel a few seconds at a time, where one
+reply holding all of it could not arrive inside the panel's reply budget. A loopback `ws://`
+listener skips both handshakes.
 
 ## For defenders
 

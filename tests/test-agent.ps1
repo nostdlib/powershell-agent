@@ -2,8 +2,10 @@
 # stand-in for the panel's agent hub (tests/hubpeer.py) over plain ws://.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-agent.ps1 [-X86] [-SkipBuild]
 # The release flavor runs (the debug flavor blocks on its popups). Scenarios:
-#   commands  the command battery, then two server-side closes: one re-dial, then the
-#             agent ends on its own with the one output line 'result: fail'
+#   commands  the command battery (listings whole and page by page, CLOSE, malformed
+#             requests; read, hash, shell), then two server-side closes: one re-dial - the
+#             listing the first session left open died with it - then the agent ends on its
+#             own with the one output line 'result: fail'
 #   exit      an Exit command: acknowledged, then the process ends (no output at all)
 #   refuse    the upgrade answered with a 404: the agent gives up at once ('result: fail')
 #   handover  one UpgradeNative whose image is two bytes that loop forever: the agent must

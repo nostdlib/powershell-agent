@@ -12,14 +12,18 @@ operating system picks a free one (a fixed one can be reserved or taken on any g
 machine).
 
 Scenarios:
-  commands   the command battery (list / read / hash / shell / unknown opcode), then the
-             server closes the socket TWICE: the agent must re-dial exactly once (same
-             session id) and, after the second close, end on its own
+  commands   the command battery (list - whole, page by page, CLOSE, malformed - / read /
+             hash / shell / unknown opcode), then the server closes the socket TWICE: the
+             agent must re-dial exactly once (same session id) - the listing the first
+             session left open must be gone - and, after the second close, end on its own
   exit        one Exit command: the agent must acknowledge and the process must end
   refuse      answer the upgrade with a bare 404: the agent must give up at once
   handover    one UpgradeNative (0x0C) whose image is two bytes, jmp to itself: the agent must
              answer status 0 and hand its thread to it - the next command gets no answer
              (the caller ends the agent process; it never comes back on its own)
+
+Listings go out the way the panel sends them (its AgentWire.BuildListCommand): the path,
+then its block - OPEN [1][maxEntries u32], NEXT [2][cursor u64], CLOSE [3][cursor u64].
 """
 import base64
 import hashlib
@@ -32,6 +36,7 @@ import time
 
 BIG_SIZE = 3 * 1024 * 1024 + 777
 MARK = 'hub-echo-' + 'x' * 40
+WIDE_COUNT = 3000      # files in the directory the battery lists page by page
 
 
 def big_file_bytes():
@@ -109,6 +114,24 @@ def cmd(opcode, corr, payload=b''):
     return bytes([opcode]) + struct.pack('<I', corr) + payload
 
 
+def list_cmd(path, cursor=0, max_entries=32768):
+    """A ListDirectory payload: the path (slashes as the panel sends them), then OPEN or NEXT."""
+    p = u16le(path.replace('\\', '/'))
+    if cursor == 0:
+        return p + b'\x01' + struct.pack('<I', max_entries)
+    return p + b'\x02' + struct.pack('<Q', cursor)
+
+
+def list_close(path, cursor):
+    """A ListDirectory payload that releases a listing: the path, then CLOSE."""
+    return u16le(path.replace('\\', '/')) + b'\x03' + struct.pack('<Q', cursor)
+
+
+def cause_of(body):
+    """The cause word of a [status != 0][cause u32] reply body (0 when there is none)."""
+    return struct.unpack('<I', body[:4])[0] if len(body) >= 4 else 0
+
+
 def read_message(conn):
     """Frames until a whole data message → (opcode, payload), or None after a Close."""
     parts = []
@@ -156,9 +179,29 @@ class Hub(object):
             self.errors.append('reply came on opcode %d (expected binary)' % m[0])
         return (status, m[1][8:], corr)
 
+    def listing(self, path, cursor=0, max_entries=32768):
+        """One ListDirectory, parsed the way the panel reads it.
+
+        kind 'whole' (format word 3: entries), 'page' (format word 4: entries, cursor,
+        more) or 'refused' (status, cause); None when the agent went away.
+        """
+        r = self.call(5, list_cmd(path, cursor, max_entries))
+        if r is None:
+            return None
+        status, body = r[0], r[1]
+        if status != 0:
+            return dict(kind='refused', status=status, cause=cause_of(body))
+        fmt = struct.unpack('<I', body[4:8])[0]
+        if fmt == 4:
+            cursor, flags = struct.unpack('<QI', body[8:20])
+            return dict(kind='page', entries=parse_entries(body, 20), cursor=cursor, more=bool(flags & 1))
+        if fmt != 3:
+            raise ValueError('format word %d' % fmt)
+        return dict(kind='whole', entries=parse_entries(body, 8))
+
 
 def make_work(workdir):
-    """The files the battery reads: a directory and a big file with known bytes."""
+    """The files the battery reads: directories and a big file with known bytes."""
     alpha = os.path.join(workdir, 'dir alpha')
     sub = os.path.join(alpha, 'sub')
     os.makedirs(sub)
@@ -170,15 +213,23 @@ def make_work(workdir):
     data = big_file_bytes()
     with open(big, 'wb') as f:
         f.write(data)
-    return alpha, big, data
+    # nine files (four to a page makes three pages) and a wide directory
+    paged = os.path.join(workdir, 'paged')
+    os.makedirs(paged)
+    for i in range(9):
+        with open(os.path.join(paged, 'f%d.txt' % i), 'wb') as f:
+            f.write(b'p')
+    wide = os.path.join(workdir, 'wide')
+    os.makedirs(wide)
+    for i in range(WIDE_COUNT):
+        with open(os.path.join(wide, 'f%05d.txt' % i), 'wb') as f:
+            f.write(b'w')
+    return alpha, big, data, paged, wide
 
 
-def parse_listing(body):
-    """The panel's DirEntry.ParseEntries, transliterated."""
-    count, fmt = struct.unpack('<II', body[:8])
-    if fmt != 3:
-        raise ValueError('format word %d' % fmt)
-    o = 8
+def parse_entries(body, o):
+    """The panel's DirEntry.ParseEntries, transliterated: entries from offset o."""
+    count = struct.unpack('<I', body[:4])[0]
     out = []
     for _ in range(count):
         attrs = body[o]
@@ -210,31 +261,101 @@ def parse_listing(body):
     return out
 
 
-def battery(hub, workdir):
-    alpha, big, data = make_work(workdir)
-    # ── roots ──
-    r = hub.call(5, u16le(''))
+def refused(r, cause):
+    """A [status 1][cause] answer."""
+    return r is not None and r[0] == 1 and cause_of(r[1]) == cause
+
+
+def battery(hub, workdir, res):
+    alpha, big, data, paged, wide = make_work(workdir)
+    # ── roots (an OPEN: the empty path is the roots) ──
+    r = hub.call(5, list_cmd(''))
     hub.check(r is not None and r[0] == 0, 'ListDirectory of the roots: status 0')
     if r and r[0] == 0:
-        roots = parse_listing(r[1])
+        roots = parse_entries(r[1], 8)
+        hub.check(struct.unpack('<I', r[1][4:8])[0] == 3, 'the roots answer as the whole listing (format word 3)')
         names = [e['name'].decode('utf-8', 'replace') for e in roots]
         hub.check(all(e['drive'] and e['dir'] for e in roots), 'every root entry is a drive and a directory')
         hub.check(any(n.lower().startswith('c:') for n in names), 'the roots include C: (%s)' % ', '.join(names))
         c = [e for e in roots if e['name'].decode('utf-8', 'replace').lower().startswith('c:')][0]
         hub.check(c['type'] == 3 and c['serial'] != 0, 'C: is a fixed drive with a volume serial')
     # ── a directory (the panel sends forward slashes and a NUL-terminated UTF-16 path) ──
-    r = hub.call(5, u16le(alpha.replace('\\', '/')))
+    r = hub.call(5, list_cmd(alpha))
     hub.check(r is not None and r[0] == 0, 'ListDirectory of a directory: status 0')
     if r and r[0] == 0:
-        ents = parse_listing(r[1])
+        ents = parse_entries(r[1], 8)
+        hub.check(struct.unpack('<I', r[1][4:8])[0] == 3, 'a directory that fits one page answers as the whole listing - nothing streams')
         names = sorted(e['name'].decode('utf-8') for e in ents)
         hub.check(names == ['a.txt', 'sub'], 'the listing names a.txt and sub (%s)' % names)
         a = [e for e in ents if e['name'] == b'a.txt'][0]
         hub.check(a['size'] == 20 and not a['dir'], 'a.txt: a 20-byte file')
         hub.check([e for e in ents if e['name'] == b'sub'][0]['dir'], 'sub: a directory')
-    r = hub.call(5, u16le('Z:/no/such/dir'))
-    hub.check(r is not None and r[0] == 1 and struct.unpack('<I', r[1][:4])[0] == 68,
+    r = hub.call(5, list_cmd('Z:/no/such/dir'))
+    hub.check(r is not None and r[0] == 1 and cause_of(r[1]) == 68,
               'ListDirectory of a missing path: status 1, cause 68 (path not found)')
+    # ── pages: nine files, four to a page ──
+    p1 = hub.listing(paged, 0, 4)
+    hub.check(p1 is not None and p1['kind'] == 'page' and len(p1['entries']) == 4 and p1['more'] and p1['cursor'] != 0,
+              'an OPEN of nine files at four a page: a page of four entries, its cursor, more to follow')
+    if p1 and p1['kind'] == 'page':
+        cursor = p1['cursor']
+        p2 = hub.listing(paged, cursor)
+        hub.check(p2 is not None and p2['kind'] == 'page' and len(p2['entries']) == 4 and p2['more'] and p2['cursor'] == cursor,
+                  'NEXT answers the second page under the same cursor')
+        p3 = hub.listing(paged, cursor)
+        hub.check(p3 is not None and p3['kind'] == 'page' and len(p3['entries']) == 1 and not p3['more'],
+                  'the third page holds the last entry and says the directory ended')
+        whole = hub.listing(paged)
+        walked = [e['name'] for page in (p1, p2, p3) if page and 'entries' in page for e in page['entries']]
+        hub.check(whole is not None and whole['kind'] == 'whole' and [e['name'] for e in whole['entries']] == walked,
+                  'the pages, in order, are the whole listing')
+        hub.check(refused(hub.call(5, list_cmd(paged, cursor)), 66),
+                  'a NEXT after the last page: status 1, cause 66 (the listing closed with it)')
+    hub.check(refused(hub.call(5, list_cmd(paged, 0xDEADBEEFCAFEBABE)), 66),
+              'a NEXT for a cursor that was never issued: status 1, cause 66')
+    # ── CLOSE ──
+    r = hub.call(5, list_cmd(alpha, 0, 1))
+    hub.check(r is not None and r[0] == 0, 'an OPEN the panel will leave before the end: status 0')
+    if r and r[0] == 0:
+        cursor_a = struct.unpack('<Q', r[1][8:16])[0]
+        before = hub.corr
+        r = hub.call(5, list_close(alpha, cursor_a))
+        hub.check(r is not None and r[0] == 0 and r[2] == before + 1 and r[1] == b'',
+                  'CLOSE answers [status 0][corrId] and nothing else (the bare status word)')
+        hub.check(refused(hub.call(5, list_cmd(alpha, cursor_a)), 66), 'a NEXT for the closed listing: status 1, cause 66')
+        r = hub.call(5, list_close(alpha, cursor_a))
+        hub.check(r is not None and r[0] == 0, 'a CLOSE for a listing already closed is acknowledged')
+    # ── malformed requests ──
+    for what, payload in (('without a block', u16le(alpha)),
+                          ('an OPEN block a byte short', u16le(alpha) + b'\x01\x00\x00\x00'),
+                          ('an unknown block tag', u16le(alpha) + b'\x09\x00\x00\x00\x00')):
+        hub.check(refused(hub.call(5, payload), 66),
+                  'a listing request %s: status 1, cause 66 (malformed command)' % what)
+    # ── a wide directory: the pages the agent cuts itself ──
+    t = time.time()
+    counts = []
+    cursor, more = 0, True
+    clean = True
+    while more and len(counts) < 64:
+        w = hub.listing(wide, cursor, 1024)
+        if w is None or w['kind'] not in ('page', 'whole'):
+            clean = False
+            break
+        counts.append(len(w['entries']))
+        more = w['kind'] == 'page' and w['more']
+        cursor = w.get('cursor', 0)
+    took = time.time() - t
+    total = sum(counts)
+    hub.check(clean and total == WIDE_COUNT and all(0 < c <= 1024 for c in counts),
+              '%d files reach the panel in %d page(s) of at most 1024 (%s) in %.1f s - about %d entries/s'
+              % (WIDE_COUNT, len(counts), '+'.join(str(c) for c in counts) or 'nothing', took,
+                 int(total / took) if took > 0 else 0))
+    # one listing stays open: the session is about to be dropped under it
+    r = hub.call(5, list_cmd(paged, 0, 1))
+    if r and r[0] == 0:
+        res['open_cursor'] = struct.unpack('<Q', r[1][8:16])[0]
+        res['open_path'] = paged
+    hub.check(r is not None and r[0] == 0 and 'open_cursor' in res, 'a listing is left open for the dropped session')
     # ── read ──
     r = hub.call(6, struct.pack('<QQ', 4096, 1000) + u16le(big.replace('\\', '/')))
     hub.check(r is not None and r[0] == 0, 'ReadFile: status 0')
@@ -389,7 +510,7 @@ def main():
                     conn.close()
                     finish()
                 if scenario == 'commands':
-                    battery(hub, workdir)
+                    battery(hub, workdir, res)
                     res['log'] = hub.log
                     # the server closes: the agent must come back exactly once
                     send_frame(conn, 8, struct.pack('>H', 1000))
@@ -433,8 +554,13 @@ def main():
                     errors.append('the re-dial changed the device id')
                 res['redial_after_s'] = round(time.time() - res.get('closed_at', time.time()), 1)
                 hub = Hub(errors, conn, time.time())
-                r = hub.call(5, u16le(''))
+                r = hub.call(5, list_cmd(''))
                 hub.check(r is not None and r[0] == 0, 'the re-dialed session answers commands')
+                if res.get('open_cursor'):
+                    # the listing the dropped session left open died with it (the panel
+                    # restarts a listing after a reconnect, it never resumes one)
+                    r = hub.call(5, list_cmd(res['open_path'], res['open_cursor']))
+                    hub.check(refused(r, 66), 'the listing the dropped session left open died with it: its cursor answers status 1, cause 66')
                 res['log'] += hub.log
                 send_frame(conn, 8, struct.pack('>H', 1000))
                 try:

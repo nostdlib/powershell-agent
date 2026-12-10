@@ -158,9 +158,15 @@
                 }
             }
             elseif ($op -eq 5) {
-                # the path as sent, '' for the roots (the panel lists them as the empty path)
-                $path = Wire-Path $frame 5
-                if ($path -eq $null) { $r = Fs-Fail 59 0 } else { $r = Fs-List $path }
+                # the request's block is validated first: a request without one, or with too
+                # few bytes for the one it names, is malformed - never a path error
+                $req = Fs-ParseListRequest $frame 5
+                if ($null -eq $req) { $r = Fs-Fail 66 0 }
+                else {
+                    # the path as sent, '' for the roots (the panel lists them as the empty path)
+                    $path = Wire-Path $frame 5
+                    if ($path -eq $null) { $r = Fs-Fail 59 0 } else { $r = Fs-List $path $req }
+                }
             }
             elseif ($op -eq 6) { $r = Fs-Read (Slice $frame 5 $n) }
             elseif ($op -eq 7) { $r = Fs-Hash (Slice $frame 5 $n) }

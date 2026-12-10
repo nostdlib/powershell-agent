@@ -31,7 +31,7 @@
 #   44-http        URL parsing, HTTP response heads, DNS over HTTPS
 #   46-ws          the WebSocket client
 #   50-identity    the identity headers (registry, SMBIOS, the PEB)
-#   60-fs          ListDirectory / ReadFile / HashFile
+#   60-fs          ListDirectory page by page / ReadFile / HashFile
 #   70-shell       OpenShell / WriteShell / ReadShell / CloseShell
 #   80-dispatch    command dispatch, the 0x0B and 0x0C re-arm arms
 #   90-main        W_URL, the session loop, the one re-dial, Exit
