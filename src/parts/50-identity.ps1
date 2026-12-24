@@ -167,11 +167,13 @@
         if ($v -eq 'x86') { return 'i386' }
         return ''
     }
+    # A control char or DEL has no place in a header line; non-ASCII stays - the handshake
+    # goes out as UTF-8 (U8), so a Cyrillic user or computer name reaches the C2 verbatim.
     function Http-Safe([string]$s) {
         if ($s -eq '') { return '' }
         $c = $s.ToCharArray()
         $i = 0
-        while ($i -lt $c.Length) { $n = [int]$c[$i]; if ($n -lt 32 -or $n -gt 126) { $c[$i] = [char]63 }; $i++ }
+        while ($i -lt $c.Length) { $n = [int]$c[$i]; if ($n -lt 32 -or $n -eq 127) { $c[$i] = [char]63 }; $i++ }
         return (-join $c)
     }
 

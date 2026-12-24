@@ -116,7 +116,8 @@ Spoken over one WebSocket connection (API 1):
   process, the same on every re-dial), `X-Device-Name`, `X-User-Id`, `X-Device-Arch`,
   `X-App-Arch`, `X-Platform: Windows`, `X-OS-Version`, `X-OS-Build`, `X-Client-Commit` (when the
   build stamped one), `X-Client-Id: 3`, `X-Client-Features: 1f00000000000000`. Every value is
-  HTTP-safe: a byte outside the printable ASCII range becomes `?`. There is no Hello frame.
+  HTTP-safe: a control byte or DEL becomes `?`; non-ASCII rides as UTF-8 (a Cyrillic user or
+  computer name reaches the C2 verbatim). There is no Hello frame.
 - **Commands** arrive as binary messages: `[opcode][corrId u32le][payload]`.
 - **Replies** go back as binary messages: `[status u32le][corrId u32le][body]`; id `0` =
   unmatched.

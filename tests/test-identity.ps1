@@ -118,6 +118,7 @@ if ([IntPtr]::Size -eq 8) {
     Assert-Eq (Head 'X-App-Arch') 'i386' 'X-App-Arch of a 32-bit process'
     Assert-Eq (Head 'X-Device-Arch') 'x86_64' 'X-Device-Arch reports the 64-bit host of a WOW64 process'
 }
-Assert-Eq (Http-Safe ('ab' + [char]0x00E9 + [char]10 + 'z')) 'ab??z' 'Http-Safe replaces a non-ASCII byte and a control byte'
+Assert-Eq (Http-Safe ('ab' + [char]0x00E9 + [char]10 + [char]127 + 'z')) ('ab' + [char]0x00E9 + '??z') 'Http-Safe replaces a control byte and DEL, keeps a non-ASCII char'
+Assert-Hex (U8 (Http-Safe ('x' + [char]0x0445 + '32'))) '78d1853332' 'a Cyrillic name reaches the wire as its UTF-8 bytes (d1 85), never as 3f'
 Assert-True ($hdr.EndsWith("`r`n") -and -not $hdr.EndsWith("`r`n`r`n")) 'the block has no blank line'
 Write-Host 'ALL IDENTITY CHECKS PASSED'
