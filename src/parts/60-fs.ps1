@@ -26,8 +26,13 @@
         # NAME TOO LONG · NAME INVALID · PATH SYNTAX BAD
         if ($u -eq (Hx 'C0000106') -or $u -eq (Hx 'C0000033') -or $u -eq (Hx 'C000003B')) { return 59 }
         if ($u -eq (Hx 'C0000101')) { return 88 }                                   # STATUS_DIRECTORY_NOT_EMPTY
-        if ($u -eq (Hx 'C00000BA')) { return 89 }                                   # STATUS_FILE_IS_A_DIRECTORY
         return 0
+    }
+    # STATUS_FILE_IS_A_DIRECTORY: no cause of itself - a read or a write onto a directory
+    # is an open failure; DeleteFile alone answers it (as 89, after its own link check).
+    function Fs-IsDirectoryStatus([int]$st) {
+        $u = [uint32]([int64]$st -band [int64]4294967295)
+        return ($u -eq (Hx 'C00000BA'))
     }
     # A path off the wire: UTF-16 up to its NUL, slashes turned to backslashes. $null
     # when it is empty, does not end, or runs past what the agent will open - never
@@ -596,10 +601,12 @@
         if ($null -eq $p) { return (Fs-Fail $script:wireStatus 0) }
         $st = Fs-DeleteOnClose $p.path 0x40
         if ($st -eq 0) { return ,(Bare 0) }
-        # a link to a directory opens as the reparse point, not as a file: take it as a link
-        if ((Fs-Cause $st) -eq 89) {
+        # a directory is refused unread - it has its own command; a link to one opens as the
+        # reparse point, not as a file, and is taken in the directory's shape
+        if (Fs-IsDirectoryStatus $st) {
             $attr = Fs-Attributes $p.path
             if ($attr -ge 0 -and ($attr -band 1024) -ne 0 -and (Fs-DeleteOnClose $p.path 0x1) -eq 0) { return ,(Bare 0) }
+            return (Fs-Fail 89 0)
         }
         return (Fs-Fail 51 $st)
     }

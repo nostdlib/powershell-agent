@@ -239,7 +239,8 @@ foreach ($notRoot in @('C:\dir', 'C:\dir\', '\\server', '\\server\', '\\server\s
     Assert-True (-not (Fs-IsRefusedRoot $notRoot)) ('taken as a directory: ' + $notRoot)
 }
 Assert-Eq (Fs-Cause (-1073741824 + 0x101)) 88 'STATUS_DIRECTORY_NOT_EMPTY is 88'
-Assert-Eq (Fs-Cause (-1073741824 + 0xBA)) 89 'STATUS_FILE_IS_A_DIRECTORY is 89'
+Assert-Eq (Fs-Cause (-1073741824 + 0xBA)) 0 'STATUS_FILE_IS_A_DIRECTORY names no cause: a read onto a directory stays the open site''s'
+Assert-Eq (Fs-IsDirectoryStatus (-1073741824 + 0xBA)) $true '...and DeleteFile recognises it'
 
 # ---- the request block: the agent's parser against the panel's builder ----
 $req = Fs-ParseListRequest (ListCommand 'C:/Windows' 0 32768 0) 5
@@ -650,7 +651,7 @@ try {
     $r = Fs-Write (WriteCommand (Join-Path $dir 'no-such-dir\file.bin') 0 $first $one)
     Assert-Eq (Verdict $r) '1/68' 'WriteFile: a write into a missing directory'
     $r = Fs-Write (WriteCommand $dir 0 $first $one)
-    Assert-Eq (Verdict $r) '1/89' 'WriteFile: a write onto a directory'
+    Assert-Eq (Verdict $r) '1/50' 'WriteFile: a write onto a directory is an open failure'
     $big16 = New-Object 'byte[]' 16777216
     $r = Fs-Write (WriteCommand (Join-Path $dir 'ceiling.bin') 0 $first $big16)
     Assert-Eq ([BitConverter]::ToUInt64($r, 4)) 16777216 'WriteFile: a 16 MiB chunk is within the ceiling and written whole'
