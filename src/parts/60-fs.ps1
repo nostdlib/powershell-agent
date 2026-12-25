@@ -594,6 +594,17 @@
         return 0
     }
 
+    # Removes a directory only when it is empty - verified by listing it first: a
+    # delete-on-close whose close finds entries in the directory says nothing (NtClose
+    # carries no status) and the directory quietly stays, where the listing answers
+    # STATUS_DIRECTORY_NOT_EMPTY (88) before anything is touched. The NTSTATUS.
+    function Fs-DeleteEmpty([string]$path) {
+        $entries = Fs-Entries $path
+        if ($null -eq $entries) { return $script:fsStatus }
+        if ($entries.Count -gt 0) { return (-1073741824 + 0x101) }
+        return (Fs-DeleteOnClose $path 0x1)
+    }
+
     # DeleteFile: a link goes as the link, a directory is refused unread (89), a read-only
     # file is refused with its attribute untouched. Causes: 51, and the OS's own.
     function Fs-Rmfile([byte[]]$f) {
@@ -686,7 +697,7 @@
             if ($null -eq $entries) { $script:treeFailed = $script:treeFailed + 1; return }
             foreach ($sub in $entries) { Fs-TreeTake $child $sub ($depth + 1) }
         }
-        Fs-Count (Fs-DeleteOnClose $child 0x1)
+        Fs-Count (Fs-DeleteEmpty $child)
     }
     function Fs-Count([int]$st) {
         if ($st -eq 0) { $script:treeDeleted = $script:treeDeleted + 1 }
@@ -727,7 +738,7 @@
                 }
                 # whatever the walk could not remove is still here: the root stays with it
                 if ($cause -eq 0) {
-                    $st = Fs-DeleteOnClose $target 0x1
+                    $st = Fs-DeleteEmpty $target
                     if ($st -ne 0) { $cause = (Fs-CauseOr 55 $st) }
                 }
             }
