@@ -37,7 +37,7 @@
 #   46-ws          the WebSocket client: the edge addresses a name is dialed through
 #                  first, the opening handshake, frames
 #   50-identity    the identity headers (registry, SMBIOS, the PEB)
-#   60-fs          ListDirectory page by page / ReadFile / HashFile
+#   60-fs          ListDirectory page by page / ReadFile / WriteFile / HashFile
 #   65-screen      GetDisplays / GetScreenshot: the Win32 modules' exports, the displays,
 #                  the two frames a display alternates in, what changed, the JPEG (WIC)
 #   70-shell       OpenShell / WriteShell / ReadShell / CloseShell

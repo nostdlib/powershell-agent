@@ -1,5 +1,5 @@
-# File-manager probe: the ntdll-only list / read / hash against what the operating system
-# says through the managed APIs (the truth source lives in the TEST only), and the
+# File-manager probe: the ntdll-only list / read / write / hash against what the operating
+# system says through the managed APIs (the truth source lives in the TEST only), and the
 # listing's wire format against a transliteration of the panel's own parser - whole
 # directories and pages alike.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-fs.ps1
@@ -80,6 +80,34 @@ function FileCommand([string]$path, [uint64]$count, [uint64]$offset) {
     CopyBytes ([BitConverter]::GetBytes([uint64]$offset)) 0 $r 8 8
     CopyBytes ([Text.Encoding]::Unicode.GetBytes(($path + [char]0))) 0 $r 16 (2 * $path.Length + 2)
     return ,$r
+}
+# The payload the panel's BuildWriteCommand puts after [opcode][corrId] (0x0D
+# PutFileContent): [size u64][offset u64][mode u8][path UTF-16LE, NUL][data] - the data
+# follows the path's terminator. $mode is PIA's File::Open flag set: write 2 · append 4 ·
+# create 8 · truncate 16.
+function WriteCommand([string]$path, [uint64]$offset, [byte]$mode, [byte[]]$data) {
+    $pb = [Text.Encoding]::Unicode.GetBytes(($path + [char]0))
+    $r = New-Object 'byte[]' (17 + $pb.Length + $data.Length)
+    CopyBytes ([BitConverter]::GetBytes([uint64]$data.Length)) 0 $r 0 8
+    CopyBytes ([BitConverter]::GetBytes([uint64]$offset)) 0 $r 8 8
+    $r[16] = $mode
+    CopyBytes ([byte[]]$pb) 0 $r 17 $pb.Length
+    CopyBytes ([byte[]]$data) 0 $r (17 + $pb.Length) $data.Length
+    return ,$r
+}
+# A write payload as the frame the panel sends: [opcode 13][corrId u32le][payload].
+function WriteFrame([byte[]]$payload, [uint32]$corrId) {
+    $r = New-Object 'byte[]' (5 + $payload.Length)
+    $r[0] = 13
+    CopyBytes ([BitConverter]::GetBytes([uint32]$corrId)) 0 $r 1 4
+    CopyBytes $payload 0 $r 5 $payload.Length
+    return ,$r
+}
+# What a file holds, read back through the agent's own ReadFile.
+function Read-Back([string]$path) {
+    $r = Fs-Read (FileCommand $path 16777216 0)
+    if ((Status $r) -ne 0) { throw ("FAIL: reading {0} back: {1}" -f $path, (Verdict $r)) }
+    return [Text.Encoding]::UTF8.GetString($r, 12, [int][BitConverter]::ToUInt64($r, 4))
 }
 # One command through the agent's own dispatch: the reply frame [status][corrId][body].
 function Agent-Reply([byte[]]$command) { return ,(DispatchCommand $command) }
@@ -552,6 +580,111 @@ try {
     $r = Fs-Hash (FileCommand (Join-Path $dir 'zero.bin') 0 0)
     $hex = ''; foreach ($x in $r[4..35]) { $hex = $hex + $x.ToString('x2') }
     Assert-Eq $hex 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' 'HashFile: the empty file hashes to SHA-256("")'
+
+    # ── write (0x0D PutFileContent) ──
+    # Every upload shape the panel sends, written into this suite's directory and read back
+    # through ReadFile - the panel's two mode words, the empty file, and the refusals.
+    $up = Join-Path $dir 'upload.bin'
+    $hello = [Text.Encoding]::ASCII.GetBytes('hello')
+    $world = [Text.Encoding]::ASCII.GetBytes('world')
+    $bang = [Text.Encoding]::ASCII.GetBytes('!!')
+    $two = [Text.Encoding]::ASCII.GetBytes('hi')
+    $none = New-Object 'byte[]' 0
+    $r = Fs-Write (WriteCommand $up 0 0x1A $hello)
+    Assert-Eq ('{0}/{1}/{2}' -f (Status $r), [BitConverter]::ToUInt64($r, 4), $r.Length) '0/5/12' 'WriteFile: chunk 0 (create|write|truncate at 0) answers 5 bytes written, a 12-byte reply'
+    Assert-Eq (Read-Back $up) 'hello' '... and the file holds exactly the chunk'
+    $r = Fs-Write (WriteCommand ($up.Replace('\', '/')) 5 0x0A $world)
+    Assert-Eq ('{0}/{1}' -f (Status $r), [BitConverter]::ToUInt64($r, 4)) '0/5' 'WriteFile: chunk 1 (create|write at the running offset) answers 5 bytes written'
+    Assert-Eq (Read-Back $up) 'helloworld' '... it lands after chunk 0, forward slashes and all (the panel''s NormalizePath form)'
+    $trunc = Join-Path $dir 'truncate.bin'
+    [IO.File]::WriteAllText($trunc, '0123456789')
+    $r = Fs-Write (WriteCommand $trunc 0 0x1A $hello)
+    Assert-Eq ('{0}/{1}' -f (Status $r), [BitConverter]::ToUInt64($r, 4)) '0/5' 'a chunk 0 over a longer file: 5 bytes written'
+    Assert-Eq (Read-Back $trunc) 'hello' '... and the file is now exactly the chunk - create|write|truncate truncates'
+    $over = Join-Path $dir 'overwrite.bin'
+    [IO.File]::WriteAllText($over, '0123456789')
+    $null = Fs-Write (WriteCommand $over 0 0x0A $hello)
+    Assert-Eq (Read-Back $over) 'hello56789' 'the later-chunk mode at offset 0 overwrites the head and keeps the tail'
+    $r = Fs-Write (WriteCommand (Join-Path $dir 'no-such-upload.bin') 0 0x02 $hello)
+    Assert-Eq (Verdict $r) '1/68' 'write without create over a missing file: status 1, cause 68 (path not found)'
+    $r = Fs-Write (WriteCommand $up 99 0x0C $bang)
+    Assert-Eq ('{0}/{1}' -f (Status $r), [BitConverter]::ToUInt64($r, 4)) '0/2' 'append answers the 2 bytes it wrote'
+    Assert-Eq (Read-Back $up) 'helloworld!!' '... at the end, whatever offset the request named'
+    $blank = Join-Path $dir 'blank.bin'
+    $r = Fs-Write (WriteCommand $blank 0 0x1A $none)
+    Assert-Eq ('{0}/{1}/{2}' -f (Status $r), [BitConverter]::ToUInt64($r, 4), $r.Length) '0/0/12' 'an empty chunk with create over a missing file: status 0, 0 bytes written'
+    Assert-Eq ([IO.File]::Exists($blank)) $true '... it made the file'
+    Assert-Eq (Read-Back $blank) '' '... and the file is empty'
+    [IO.File]::WriteAllText($blank, 'something was here')
+    $null = Fs-Write (WriteCommand $blank 0 0x1A $none)
+    Assert-Eq (Read-Back $blank) '' 'an empty chunk with truncate empties the file it finds'
+    # the panel's own chunk size, one byte over four full 256 KiB pieces: each piece's first
+    # and last byte carry its number, so a piece landing early, late or over another shows
+    $piece = New-Object 'byte[]' 262144
+    for ($i = 0; $i -lt 262144; $i++) { $piece[$i] = [byte](($i * 7) -band 255) }
+    $big = New-Object 'byte[]' (1048576 + 1)
+    for ($p = 0; $p -lt 4; $p++) {
+        CopyBytes $piece 0 $big ($p * 262144) 262144
+        $big[($p * 262144)] = [byte](0x10 + $p)
+        $big[(($p + 1) * 262144) - 1] = [byte](0x20 + $p)
+    }
+    $big[1048576] = 0xAA
+    $bigPath = Join-Path $dir 'big.bin'
+    $r = Fs-Write (WriteCommand $bigPath 0 0x1A $big)
+    Assert-Eq ('{0}/{1}' -f (Status $r), [BitConverter]::ToUInt64($r, 4)) '0/1048577' 'WriteFile: a 1 MiB + 1 chunk - five pieces - answers every byte written'
+    $r = Fs-Hash (FileCommand $bigPath 0 0)
+    $hex = ''; foreach ($x in $r[4..35]) { $hex = $hex + $x.ToString('x2') }
+    Assert-Eq $hex (Sha256-Hex $big) '... and the file hashes to the chunk: the pieces landed in order, each at its own offset'
+    $r = Fs-Write (WriteCommand $bigPath 1048577 0x0A $hello)
+    Assert-Eq ('{0}/{1}' -f (Status $r), [BitConverter]::ToUInt64($r, 4)) '0/5' '... and the next chunk lands after it, at the running offset'
+    $r = Fs-Hash (FileCommand $bigPath 0 0)
+    $hex = ''; foreach ($x in $r[4..35]) { $hex = $hex + $x.ToString('x2') }
+    $all = New-Object 'byte[]' (1048576 + 1 + 5)
+    CopyBytes $big 0 $all 0 $big.Length
+    CopyBytes $hello 0 $all $big.Length 5
+    Assert-Eq $hex (Sha256-Hex $all) '... so the whole upload hashes to what was sent'
+
+    # ---- malformed requests: refused before anything is opened ----
+    $r = Fs-Write (WriteCommand '' 0 0x1A $hello)
+    Assert-Eq (Verdict $r) '1/66' 'an empty path is malformed'
+    $short = WriteCommand $up 0 0x1A $two
+    CopyBytes ([BitConverter]::GetBytes([uint64]4)) 0 $short 0 8
+    $r = Fs-Write $short
+    Assert-Eq (Verdict $r) '1/66' 'a size that disagrees with the data present is malformed - never clamped'
+    # a path that never terminates: its units run to the last byte, the data lost inside it
+    $unterm = New-Object 'byte[]' 29
+    CopyBytes ([BitConverter]::GetBytes([uint64]2)) 0 $unterm 0 8
+    $unterm[16] = 0x0A
+    CopyBytes ([Text.Encoding]::Unicode.GetBytes('C:/abc')) 0 $unterm 17 10
+    CopyBytes ([byte[]]$two) 0 $unterm 27 2
+    $r = Fs-Write $unterm
+    Assert-Eq (Verdict $r) '1/66' 'a path that never terminates is malformed'
+    foreach ($m in @(0, 1, 8)) {
+        $r = Fs-Write (WriteCommand $up 0 ([byte]$m) $hello)
+        Assert-Eq (Verdict $r) '1/66' ('mode 0x{0:X2} names neither write nor append: malformed' -f $m)
+    }
+    $r = Fs-Write (WriteCommand $up 0 0x14 $hello)
+    Assert-Eq (Verdict $r) '1/66' 'truncate with append is malformed'
+    $r = Fs-Write (WriteCommand $up 4096 0x1A $hello)
+    Assert-Eq (Verdict $r) '1/66' 'truncate at an offset other than 0 is malformed'
+    $r = Fs-Write (New-Object 'byte[]' 18)
+    Assert-Eq (Verdict $r) '1/66' 'an 18-byte payload - a header and one unit short of a terminator - is malformed'
+    Assert-Eq (Read-Back $up) 'helloworld!!' '... and none of them touched the file'
+    $r = Fs-Write (WriteCommand ($dir + '\' + ('x' * 4001)) 0 0x1A $none)
+    Assert-Eq (Verdict $r) '1/59' 'a path past the agent''s 4000-unit cap: status 1, cause 59 (path too long)'
+    $r = Fs-Write (WriteCommand $dir 0 0x1A $hello)
+    Assert-Eq (Verdict $r) '1/50' 'writing a DIRECTORY: status 1, cause 50 (STATUS_FILE_IS_A_DIRECTORY names no cause)'
+
+    # ---- through the dispatch: the id is spliced in, the body is the count ----
+    $sent = Join-Path $dir 'dispatched.bin'
+    $frame = Agent-Reply (WriteFrame (WriteCommand $sent 0 0x1A $hello) 0x2A)
+    Assert-Eq $frame.Length 16 'a write through the dispatch: [status][corrId][bytesWritten u64], 16 bytes'
+    Assert-Eq ([BitConverter]::ToUInt32($frame, 0)) 0 '... status 0'
+    Assert-Eq ([BitConverter]::ToUInt32($frame, 4)) 0x2A '... echoing its correlation id'
+    Assert-Eq ([BitConverter]::ToUInt64($frame, 8)) 5 '... and the byte count in the body'
+    Assert-Eq (Read-Back $sent) 'hello' '... and the file is written'
+    $r = Panel-View (Agent-Reply (WriteFrame (WriteCommand '' 0 0x1A $hello) 0x2A))
+    Assert-Eq (Verdict $r) '1/66' 'a malformed write answers the same refusal through the dispatch'
 } finally {
     [IO.File]::SetAttributes($ro, [IO.FileAttributes]::Normal)
     $null = [IO.Directory]::Delete($dir, $true)

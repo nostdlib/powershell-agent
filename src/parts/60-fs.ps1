@@ -1,7 +1,8 @@
-    # ── 60-fs.ps1 ─ the file manager: list, read, hash ────────────────────────────
+    # ── 60-fs.ps1 ─ the file manager: list, read, write, hash ─────────────────────
     # PIA's Windows file layer on the bare NT API, logical drives only (no portable
     # devices): NtQueryDirectoryFile one entry at a time - a directory listed page by page,
-    # so one too big for a reply never has to fit one - NtReadFile, a streamed SHA-256.
+    # so one too big for a reply never has to fit one - NtReadFile, NtWriteFile (the chunks
+    # the panel uploads through PutFileContent), a streamed SHA-256.
     # A failure answers [status 1][cause u32] with PIA's platform-independent cause
     # codes - the agent classifies its own OS error, the panel never maps NTSTATUSes.
 
@@ -350,7 +351,7 @@
     }
 
 
-    # ── read / hash ───────────────────────────────────────────────────────────────
+    # ── read / write / hash ───────────────────────────────────────────────────────
     # [count u64][offset u64][path]: the file, opened for reading.
     function Fs-OpenFile([byte[]]$f) {
         $path = Wire-Path $f 16
@@ -456,4 +457,98 @@
         $null = CallInst $sha 'TransformFinalBlock' @([byte[]]$empty, [int]0, [int]0)
         $digest = [byte[]](@(GetProp $sha 'Hash')[0])
         return ,(Join-Bytes @((U32Bytes 0), $digest))
+    }
+
+    # The upload request's fields, or $null with $script:writeCause = the refusal (66 a
+    # malformed request, 59 a path past what the agent opens). $f is the command's payload,
+    # [size u64][offset u64][mode u8][path CHAR16..NUL][data]: the data starts where the
+    # path's terminator ends, so the path is measured here and not by Wire-Path. The data
+    # must be exactly `size` bytes - a short span would store half a chunk under the name of
+    # the whole - and the mode keeps PIA's File::Open flags (write 2 · append 4 · create 8 ·
+    # truncate 16) with a truncate only on a plain write at offset 0: one with append or at
+    # another offset would empty the file before a positioning that can still fail.
+    function Fs-ParseWrite([byte[]]$f) {
+        $script:writeCause = 66
+        $n = $f.Length
+        if ($n -lt 19) { return $null }
+        $size = RdU64 $f 0
+        $offset = RdU64 $f 8
+        $mode = ([int]$f[16]) -band 30
+        if (($mode -band 6) -eq 0) { return $null }
+        if (($mode -band 16) -ne 0 -and (($mode -band 2) -eq 0 -or ($mode -band 4) -ne 0 -or $offset -ne 0)) { return $null }
+        $units = 0
+        $max = [int][Math]::Floor(($n - 17) / 2)
+        while ($units -lt $max -and ([int]$f[(17 + 2 * $units)] -ne 0 -or [int]$f[(18 + 2 * $units)] -ne 0)) { $units++ }
+        if ($units -lt 1 -or $units -ge $max) { return $null }
+        $dataOff = 17 + (2 * $units) + 2
+        if ([uint64]($n - $dataOff) -ne $size -or $size -gt 16777216) { return $null }
+        $script:writeCause = 59
+        if ($units -gt 4000) { return $null }
+        $script:writeCause = 0
+        $path = (S16 $f 17 (2 * $units)).Replace('/', '\')
+        return @{ size = $size; offset = $offset; mode = $mode; dataOff = $dataOff; path = $path }
+    }
+    # Opens $path the way the upload's mode asks, after PIA's Windows File::Open. Append
+    # asks for FILE_APPEND_DATA and NOT FILE_WRITE_DATA: holding both, a write lands at the
+    # file pointer - 0 after the open - and the "append" overwrites the head. The handle, or
+    # $null with $script:fsStatus = the NTSTATUS.
+    function Fs-OpenWrite([string]$path, [int]$mode) {
+        # FILE_READ_ATTRIBUTES | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+        # FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE - the FILE_GENERIC_WRITE set
+        # without the generic bit, which only kernel32's CreateFile maps
+        $access = [uint32]1180054
+        if (($mode -band 4) -ne 0) { $access = [uint32]1180052 }
+        # the disposition: create+truncate FILE_OVERWRITE_IF (5) · create FILE_OPEN_IF (3) ·
+        # truncate FILE_OVERWRITE (4) · neither FILE_OPEN (1)
+        $disp = [uint32]1
+        if (($mode -band 8) -ne 0) {
+            if (($mode -band 16) -ne 0) { $disp = [uint32]5 } else { $disp = [uint32]3 }
+        } elseif (($mode -band 16) -ne 0) { $disp = [uint32]4 }
+        return (Fs-Open $path $access 1 $disp 96)
+    }
+    # Writes $size bytes of $f from $dataOff in 256 KiB pieces, every piece at its own
+    # absolute offset; an append handle takes a NULL one instead, so NT lands the write at
+    # the end whatever offset the request named. $script:writeStatus is the write error
+    # (0 = none), $script:writeTotal the byte count written.
+    function Fs-WritePieces([IntPtr]$h, [byte[]]$f, [int]$dataOff, [uint64]$size, [uint64]$start, [bool]$append) {
+        $script:writeStatus = 0
+        $script:writeTotal = [uint64]0
+        if ($size -eq 0) { return }
+        $chunk = New-Object 'byte[]' 262144
+        $wrf = $K.wrf
+        $zero = [IntPtr]::Zero
+        $posp = $zero
+        if (-not $append) { $posp = MemAlloc 8 }
+        while ($script:writeTotal -lt $size) {
+            $n = $size - $script:writeTotal
+            if ($n -gt 262144) { $n = 262144 }
+            $done = [int]$script:writeTotal
+            CopyBytes $f ($dataOff + $done) $chunk 0 ([int]$n)
+            if (-not $append) { MemWrBytes $posp 0 (U64Bytes ($start + $script:writeTotal)) }
+            $iosb = New-Iosb
+            $st = [int](Nc $wrf @([IntPtr]$h, [IntPtr]$zero, [IntPtr]$zero, [IntPtr]$zero, [byte[]]$iosb, [byte[]]$chunk, [uint32]$n, [IntPtr]$posp, [IntPtr]$zero))
+            if ($st -lt 0) { $script:writeStatus = $st; break }
+            $got = Iosb-Info $iosb
+            # a piece that wrote nothing would spin forever
+            if ($got -eq 0) { break }
+            $script:writeTotal = $script:writeTotal + $got
+        }
+        if (-not $append) { MemFree $posp }
+    }
+    # WriteFile, the upload command (PIA's PutFileContent): the panel sends chunk 0 as
+    # create|write|truncate at offset 0 and every later chunk as create|write at the running
+    # offset, an empty file as ONE size 0 chunk. The reply is [status 0][bytesWritten u64] -
+    # the panel wants the whole chunk, so a short write answers the count that really landed.
+    function Fs-Write([byte[]]$f) {
+        $req = Fs-ParseWrite $f
+        if ($null -eq $req) { return ,(Fs-Fail $script:writeCause 0) }
+        $h = Fs-OpenWrite $req.path $req.mode
+        if (-not $h) { return ,(Fs-Fail 50 $script:fsStatus) }
+        # a write handle shares reading only: leaked, it would keep the uploaded file
+        # locked against the operator's next write or delete until the process ends
+        try { Fs-WritePieces $h $f $req.dataOff $req.size $req.offset (($req.mode -band 4) -ne 0) }
+        finally { Nt-Close $h }
+        $st = $script:writeStatus
+        if ($st -ne 0) { return ,(Fs-Fail 53 $st) }
+        return ,(Join-Bytes @((U32Bytes 0), (U64Bytes $script:writeTotal)))
     }

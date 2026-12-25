@@ -175,6 +175,7 @@
             elseif ($op -eq 10) { $script:exiting = $true; $r = Bare 0 }
             elseif ($op -eq 11) { $r = Bare (Invoke-UpgradeNet (Slice $frame 5 $n)) }
             elseif ($op -eq 12) { $r = Bare (Invoke-UpgradeNative (Slice $frame 5 $n)) }
+            elseif ($op -eq 13) { $r = Fs-Write (Slice $frame 5 $n) }
             else { $r = Bare 2 }
         } catch {
             Dbg '[cmd] handler threw' $_.Exception.Message #dbg
