@@ -168,6 +168,80 @@ CopyBytes ([Text.Encoding]::Unicode.GetBytes('C:/Windows')) 0 $un 16 20
 $r = Fs-Read $un
 Assert-Eq (Verdict $r) '1/59' 'an unterminated path: status 1, cause 59 (path too long)'
 
+# ---- write-side request shapes (AgentWire.BuildWriteFileCommand / BuildCreateDirectoryCommand /
+# BuildDeleteDirectoryCommand / BuildDeleteFileCommand): the handler's payload after [opcode][corrId] ----
+function WriteCommandRaw([byte[]]$pathBytes, [uint64]$size, [uint64]$offset, [byte]$mode, [byte[]]$data) {
+    $r = New-Object 'byte[]' (17 + $pathBytes.Length + $data.Length)
+    CopyBytes ([BitConverter]::GetBytes([uint64]$size)) 0 $r 0 8
+    CopyBytes ([BitConverter]::GetBytes([uint64]$offset)) 0 $r 8 8
+    $r[16] = $mode
+    CopyBytes $pathBytes 0 $r 17 $pathBytes.Length
+    CopyBytes $data 0 $r (17 + $pathBytes.Length) $data.Length
+    return ,$r
+}
+function PathBytesOf([string]$path) { return ,([Text.Encoding]::Unicode.GetBytes(($path + [char]0))) }
+function WriteCommand([string]$path, [uint64]$offset, [byte]$mode, [byte[]]$data) { return ,(WriteCommandRaw (PathBytesOf $path) ([uint64]$data.Length) $offset $mode $data) }
+function PathCommandRaw([byte]$op, [byte[]]$pathBytes, [byte[]]$after) {
+    $r = New-Object 'byte[]' ($pathBytes.Length + $after.Length)
+    CopyBytes $pathBytes 0 $r 0 $pathBytes.Length
+    CopyBytes $after 0 $r $pathBytes.Length $after.Length
+    return ,$r
+}
+function MkdirCommand([string]$path) { return ,(PathCommandRaw 14 (PathBytesOf $path) @()) }
+function RmdirCommand([string]$path, [byte]$flags) { return ,(PathCommandRaw 15 (PathBytesOf $path) @($flags)) }
+function RmfileCommand([string]$path) { return ,(PathCommandRaw 16 (PathBytesOf $path) @()) }
+$none = New-Object 'byte[]' 0
+$one = New-Object 'byte[]' 1
+$over = 'C:\' + ('a' * 2045)      # 2048 units: one past the limit
+$first = [byte]0x1A               # the panel's chunk 0: create | write | truncate
+Assert-Eq (Verdict (Fs-Write (New-Object 'byte[]' 10))) '1/66' 'WriteFile with a short frame: cause 66'
+Assert-Eq (Verdict (Fs-Write (WriteCommandRaw (PathBytesOf 'C:\file.bin') 2 0 $first ([byte[]]@(1, 2, 3))))) '1/66' 'WriteFile: a size that differs from the data present'
+Assert-Eq (Verdict (Fs-Write (WriteCommandRaw ([Text.Encoding]::Unicode.GetBytes('C:\file.bin')) 0 0 $first $none))) '1/66' 'WriteFile: an unterminated path'
+Assert-Eq (Verdict (Fs-Write (WriteCommandRaw ([Text.Encoding]::Unicode.GetBytes('C:\fil')) 0 0 $first $none))) '1/66' 'WriteFile: a path of odd length'
+Assert-Eq (Verdict (Fs-Write (WriteCommand '' 0 $first $none))) '1/66' 'WriteFile: an empty path'
+Assert-Eq (Verdict (Fs-Write (WriteCommand $over 0 $first $one))) '1/59' 'WriteFile: a 2048-unit path is too long'
+Assert-Eq (Verdict (Fs-Write (WriteCommand 'C:\file.bin' 0 0x00 $none))) '1/66' 'WriteFile: mode 0'
+Assert-Eq (Verdict (Fs-Write (WriteCommand 'C:\file.bin' 0 0x01 $none))) '1/66' 'WriteFile: a read-only mode'
+Assert-Eq (Verdict (Fs-Write (WriteCommand 'C:\file.bin' 0 0x08 $none))) '1/66' 'WriteFile: create without write or append'
+Assert-Eq (Verdict (Fs-Write (WriteCommand 'C:\file.bin' 0 0x10 $none))) '1/66' 'WriteFile: truncate without write'
+Assert-Eq (Verdict (Fs-Write (WriteCommand 'C:\file.bin' 8 0x12 $none))) '1/66' 'WriteFile: truncate at a non-zero offset'
+Assert-Eq (Verdict (Fs-Write (WriteCommand 'C:\file.bin' 0 0x14 $none))) '1/66' 'WriteFile: append with truncate'
+Assert-Eq (Verdict (Fs-Write (WriteCommandRaw (PathBytesOf 'C:\file.bin') 16777217 0 $first $one))) '1/66' 'WriteFile: a size past the 16 MiB ceiling is refused, never clamped'
+# the mode's other bits are dropped by the parser, not refused
+$req = Fs-ParseWrite (WriteCommand 'C:\file.bin' 0 0x23 $one)
+Assert-Eq $req.mode 2 'WriteFile: a mode carrying the read bit parses as a write'
+$req = Fs-ParseWrite (WriteCommand 'C:\file.bin' 0 0x22 $one)
+Assert-Eq $req.mode 2 'WriteFile: a mode carrying the binary bit parses as a write'
+Assert-Eq (Verdict (Fs-Write (WriteCommand 'C:\file.bin' 0 0x20 $one))) '1/66' 'WriteFile: a mode of dropped bits alone'
+Assert-Eq (Verdict (Fs-Mkdir (MkdirCommand $over))) '1/59' 'CreateDirectory: a 2048-unit path is too long'
+Assert-Eq (Verdict (Fs-Rmdir (RmdirCommand $over 0))) '1/59' 'DeleteDirectory: a 2048-unit path is too long'
+Assert-Eq (Verdict (Fs-Rmfile (RmfileCommand $over))) '1/59' 'DeleteFile: a 2048-unit path is too long'
+$odd = [byte[]]([Text.Encoding]::Unicode.GetBytes('C:\dir') + [byte[]]@(0))
+foreach ($pair in @(@('CreateDirectory', 'Fs-Mkdir', 14), @('DeleteFile', 'Fs-Rmfile', 16))) {
+    $tag = '0x0' + $pair[2]
+    $handler = (Get-Item ('function:' + $pair[1])).ScriptBlock
+    Assert-Eq (Verdict (& $handler (PathCommandRaw $pair[2] ([Text.Encoding]::Unicode.GetBytes('C:\dir')) @()))) '1/66' ($tag + ': an unterminated path')
+    Assert-Eq (Verdict (& $handler (PathCommandRaw $pair[2] (PathBytesOf 'C:\dir') $one))) '1/66' ($tag + ': a byte after the path')
+    Assert-Eq (Verdict (& $handler (PathCommandRaw $pair[2] $odd @()))) '1/66' ($tag + ': a path of odd length')
+    Assert-Eq (Verdict (& $handler (PathCommandRaw $pair[2] $none @()))) '1/66' ($tag + ': an empty path')
+}
+Assert-Eq (Verdict (Fs-Rmdir (PathCommandRaw 15 ([Text.Encoding]::Unicode.GetBytes('C:\dir')) @(0, 0)))) '1/66' 'DeleteDirectory: no flags byte after the path'
+Assert-Eq (Verdict (Fs-Rmdir (PathCommandRaw 15 (PathBytesOf 'C:\dir') @(1, 0)))) '1/66' 'DeleteDirectory: two bytes after the path'
+Assert-Eq (Verdict (Fs-Rmdir (PathCommandRaw 15 ([Text.Encoding]::Unicode.GetBytes('C:\dir')) $one))) '1/66' 'DeleteDirectory: an unterminated path'
+# the roots a recursive remove refuses whole: [status 1][cause 66][0 deleted][0 failed]
+foreach ($root in @('C:\', 'C:', 'C:dir', '\', '/', '\\', '\\server\share', '\\server\share\', '\\?\C:', '\\?\C:\', '\\.\C:\', '\\?\Volume{12345678-1234-1234-1234-123456789abc}\', '\\?\UNC\server\share', '\\?\UNC\server\share\', 'C:\dir\..', 'C:\dir\..\other', 'C:\.\dir')) {
+    Assert-True (Fs-IsRefusedRoot $root.Replace('/', '\')) ('refused as a root: ' + $root)
+    $r = Fs-Rmdir (RmdirCommand $root 1)
+    Assert-Eq ([BitConverter]::ToString($r)) ('01-00-00-00-42-00-00-00-00-00-00-00-00-00-00-00') ('a recursive remove of ' + $root + ': refused whole, nothing touched')
+}
+# a server without a share is no root: it names nothing, and the open says so
+foreach ($notRoot in @('C:\dir', 'C:\dir\', '\\server', '\\server\', '\\server\share\dir', '\\?\C:\dir', '\\?\UNC\server\share\dir', 'dir', '\dir')) {
+    Assert-True (-not (Fs-IsRefusedRoot $notRoot)) ('taken as a directory: ' + $notRoot)
+}
+Assert-Eq (Fs-Cause (-1073741824 + 0x101)) 88 'STATUS_DIRECTORY_NOT_EMPTY is 88'
+Assert-Eq (Fs-Cause (-1073741824 + 0xBA)) 0 'STATUS_FILE_IS_A_DIRECTORY names no cause: a read onto a directory stays the open site''s'
+Assert-Eq (Fs-IsDirectoryStatus (-1073741824 + 0xBA)) $true '...and DeleteFile recognises it'
+
 # ---- the request block: the agent's parser against the panel's builder ----
 $req = Fs-ParseListRequest (ListCommand 'C:/Windows' 0 32768 0) 5
 Assert-Eq $req.block 1 'an OPEN block parses: the block'
@@ -552,6 +626,121 @@ try {
     $r = Fs-Hash (FileCommand (Join-Path $dir 'zero.bin') 0 0)
     $hex = ''; foreach ($x in $r[4..35]) { $hex = $hex + $x.ToString('x2') }
     Assert-Eq $hex 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' 'HashFile: the empty file hashes to SHA-256("")'
+
+    # ── write / create / remove ──
+    $next = [byte]0x0A               # the panel's later chunks: create | write
+    $up = Join-Path $dir 'upload.bin'
+    $r = Fs-Write (WriteCommand $up 0 $first ([Text.Encoding]::ASCII.GetBytes('hello ')))
+    Assert-Eq ('{0}/{1}' -f (Status $r), [BitConverter]::ToUInt64($r, 4)) '0/6' 'WriteFile: chunk 0 at offset 0 creates the file, 6 bytes written'
+    $r = Fs-Write (WriteCommand $up 6 $next ([Text.Encoding]::ASCII.GetBytes('world')))
+    Assert-Eq ([BitConverter]::ToUInt64($r, 4)) 5 'WriteFile: chunk 1 lands at its offset'
+    Assert-Eq ([IO.File]::ReadAllText($up)) 'hello world' '...so the file holds both chunks in order'
+    $r = Fs-Write (WriteCommand $up 1 $next ([Text.Encoding]::ASCII.GetBytes('Z')))
+    Assert-Eq ([IO.File]::ReadAllText($up)) 'hZllo world' 'a chunk over one byte in the middle rewrites that byte alone'
+    $r = Fs-Write (WriteCommand $up 0 ([byte]0x0C) ([Text.Encoding]::ASCII.GetBytes('!')))
+    Assert-Eq ([IO.File]::ReadAllText($up)) 'hZllo world!' 'an append chunk goes to the end, whatever its offset'
+    $r = Fs-Write (WriteCommand $up 0 ([byte]0x06) ([Text.Encoding]::ASCII.GetBytes('!')))
+    Assert-Eq ([IO.File]::ReadAllText($up)) 'hZllo world!!' 'a chunk with write and append both set appends: append wins'
+    $r = Fs-Write (WriteCommand $up 0 $first ([Text.Encoding]::ASCII.GetBytes('xy')))
+    Assert-Eq ([IO.File]::ReadAllText($up)) 'xy' 'a first chunk over an existing file replaces it'
+    $r = Fs-Write (WriteCommand (Join-Path $dir 'empty.bin') 0 $first $none)
+    Assert-Eq ('{0}/{1}' -f (Status $r), [BitConverter]::ToUInt64($r, 4)) '0/0' 'WriteFile: a chunk of no data is a success'
+    Assert-Eq ([IO.File]::ReadAllBytes((Join-Path $dir 'empty.bin'))).Length 0 '...that made an empty file'
+    $frame = Agent-Reply ([byte[]](@(13) + [BitConverter]::GetBytes([uint32]4242) + (WriteCommand (Join-Path $dir 'wired.bin') 0 $first ([Text.Encoding]::ASCII.GetBytes('ok')))))
+    # the id as the bytes the test itself wrote, never a hand conversion
+    Assert-Eq ([BitConverter]::ToString($frame)) ('00-00-00-00-' + [BitConverter]::ToString([BitConverter]::GetBytes([uint32]4242)) + '-02-00-00-00-00-00-00-00') 'WriteFile through the dispatch: [status 0][corrId][bytesWritten 2]'
+    $r = Fs-Write (WriteCommand (Join-Path $dir 'no-such-dir\file.bin') 0 $first $one)
+    Assert-Eq (Verdict $r) '1/68' 'WriteFile: a write into a missing directory'
+    $r = Fs-Write (WriteCommand $dir 0 $first $one)
+    Assert-Eq (Verdict $r) '1/50' 'WriteFile: a write onto a directory is an open failure'
+    $big16 = New-Object 'byte[]' 16777216
+    $r = Fs-Write (WriteCommand (Join-Path $dir 'ceiling.bin') 0 $first $big16)
+    Assert-Eq ([BitConverter]::ToUInt64($r, 4)) 16777216 'WriteFile: a 16 MiB chunk is within the ceiling and written whole'
+    Assert-Eq ([IO.File]::ReadAllBytes((Join-Path $dir 'ceiling.bin'))).Length 16777216 '...the file holds all of it'
+
+    $made = Join-Path $dir 'made'
+    $r = Fs-Mkdir (MkdirCommand $made)
+    Assert-Eq (Status $r) 0 'CreateDirectory: status 0'
+    Assert-Eq ([IO.Directory]::Exists($made)) $true '...the directory is there'
+    Assert-Eq (Status (Fs-Mkdir (MkdirCommand $made))) 0 'a directory that is already there is a success'
+    Assert-Eq (Status (Fs-Mkdir (MkdirCommand ($made + '\')))) 0 '...trailing separator included'
+    Assert-Eq (Verdict (Fs-Mkdir (MkdirCommand (Join-Path $dir 'no-such-dir\child')))) '1/68' 'CreateDirectory under a missing parent'
+
+    $full = Join-Path $dir 'full'
+    $null = [IO.Directory]::CreateDirectory($full)
+    [IO.File]::WriteAllText((Join-Path $full 'kept.txt'), 'k')
+    $r = Fs-Rmdir (RmdirCommand $full 0)
+    Assert-Eq (Verdict $r) '1/88' 'DeleteDirectory: a non-recursive remove of a directory with a file, cause 88'
+    Assert-Eq ([IO.File]::Exists((Join-Path $full 'kept.txt'))) $true '...nothing inside was touched'
+    Assert-Eq ([BitConverter]::ToString($r[8..15])) '00-00-00-00-00-00-00-00' '...nothing counted either'
+    $emptyDir = Join-Path $dir 'empty-dir'
+    $null = [IO.Directory]::CreateDirectory($emptyDir)
+    # the counts are the entries beneath the root; the root itself is not one
+    $r = Fs-Rmdir (RmdirCommand $emptyDir 0)
+    Assert-Eq ([BitConverter]::ToString($r)) '00-00-00-00-00-00-00-00-00-00-00-00' 'DeleteDirectory: a non-recursive remove of an empty directory: [0][0 taken][0 left]'
+    Assert-Eq ([IO.Directory]::Exists($emptyDir)) $false '...and it is gone'
+    $flagged = Join-Path $dir 'flagged'
+    $null = [IO.Directory]::CreateDirectory($flagged)
+    $r = Fs-Rmdir (PathCommandRaw 15 (PathBytesOf $flagged) @([byte]1))
+    Assert-Eq ([BitConverter]::ToString($r)) '00-00-00-00-00-00-00-00-00-00-00-00' 'a recursive remove asked with the raw flag byte 0x01'
+    # deep.bin, b, mid.bin, a, top.bin, c: six entries, the root not counted
+    $tree = Join-Path $dir 'tree'
+    foreach ($d in @('a\b', 'c')) { $null = [IO.Directory]::CreateDirectory((Join-Path $tree $d)) }
+    foreach ($f in @('a\b\deep.bin', 'a\mid.bin', 'top.bin')) { [IO.File]::WriteAllText((Join-Path $tree $f), 't') }
+    $r = Fs-Rmdir (RmdirCommand $tree 1)
+    Assert-Eq ([BitConverter]::ToString($r)) '00-00-00-00-06-00-00-00-00-00-00-00' 'DeleteDirectory: a recursive remove of a two-level tree takes 6, leaves 0'
+    Assert-Eq ([IO.Directory]::Exists($tree)) $false '...and the root is gone'
+    # the walk recurses while the parent's level is under 16: sixteen levels go whole, seventeen stay
+    foreach ($levels in @(16, 17)) {
+        $deepRoot = Join-Path $dir ('deep' + $levels)
+        $deep = $deepRoot
+        for ($i = 1; $i -le $levels; $i++) { $deep = Join-Path $deep ('d' + $i); $null = [IO.Directory]::CreateDirectory($deep) }
+        [IO.File]::WriteAllText((Join-Path $deep 'leaf.txt'), 'l')
+        $r = Fs-Rmdir (RmdirCommand $deepRoot 1)
+        $hex = [BitConverter]::ToString($r)
+        if ($levels -eq 16) {
+            Assert-Eq $hex ('00-00-00-00-11-00-00-00-00-00-00-00') 'DeleteDirectory: a tree sixteen levels deep is taken whole (the leaf + 16 directories)'
+        } else {
+            Assert-Eq $hex ('01-00-00-00-58-00-00-00-00-00-00-00-11-00-00-00') 'DeleteDirectory: a tree seventeen levels deep stays from level 17 up: [1][88][0 taken][17 left]'
+            Assert-Eq ([IO.File]::Exists((Join-Path $deep 'leaf.txt'))) $true '...the leaf among them'
+        }
+    }
+    # a junction is removed as the link; its target's content stays
+    $target = Join-Path $dir 'target'
+    $null = [IO.Directory]::CreateDirectory($target)
+    [IO.File]::WriteAllText((Join-Path $target 'keep.txt'), 'k')
+    $junction = Join-Path $dir 'junction'
+    & cmd.exe /c ('mklink /J "' + $junction + '" "' + $target + '"') | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        $r = Fs-Rmdir (RmdirCommand $junction 1)
+        Assert-Eq ([BitConverter]::ToString($r)) '00-00-00-00-01-00-00-00-00-00-00-00' 'DeleteDirectory: a recursive remove of a junction takes the link alone'
+        Assert-Eq ([IO.Directory]::Exists($junction)) $false '...the junction is gone'
+        Assert-Eq ([IO.File]::Exists((Join-Path $target 'keep.txt'))) $true '...its target''s content is not'
+    } else { Write-Host '     mklink unavailable: the junction case not exercised' }
+    # a directory SYMLINK through DeleteFile: the file form is refused as a directory, the
+    # link is then taken in the directory's shape
+    $dirlink = Join-Path $dir 'dirlink'
+    & cmd.exe /c ('mklink /D "' + $dirlink + '" "' + $target + '"') | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        $r = Fs-Rmfile (RmfileCommand $dirlink)
+        Assert-Eq (Status $r) 0 'DeleteFile of a directory symlink: status 0, the link taken as a link'
+        Assert-Eq ([IO.Directory]::Exists($dirlink)) $false '...the link is gone'
+        Assert-Eq ([IO.File]::Exists((Join-Path $target 'keep.txt'))) $true '...its target''s content is not'
+    } else { Write-Host '     mklink /D unavailable: the directory-symlink case not exercised' }
+    Assert-Eq (Verdict (Fs-Rmdir (RmdirCommand $big 1))) '1/55' 'DeleteDirectory of a FILE: the directory site answers (55)'
+    Assert-Eq (Verdict (Fs-Rmdir (RmdirCommand (Join-Path $dir 'no-such-dir') 1))) '1/68' 'DeleteDirectory of a missing directory'
+
+    $gone = Join-Path $dir 'gone.txt'
+    [IO.File]::WriteAllText($gone, 'g')
+    $frame = Agent-Reply ([byte[]](@(16) + [BitConverter]::GetBytes([uint32]4343) + (RmfileCommand $gone)))
+    Assert-Eq ([BitConverter]::ToString($frame)) ('00-00-00-00-' + [BitConverter]::ToString([BitConverter]::GetBytes([uint32]4343))) 'DeleteFile through the dispatch: the bare status word with its id'
+    Assert-Eq ([IO.File]::Exists($gone)) $false '...and the file is gone'
+    Assert-Eq (Verdict (Fs-Rmfile (RmfileCommand (Join-Path $dir 'nope.txt')))) '1/68' 'DeleteFile of a missing file'
+    Assert-Eq (Verdict (Fs-Rmfile (RmfileCommand $dir))) '1/89' 'DeleteFile of a directory'
+    $frame = Agent-Reply ([byte[]](@(15) + [BitConverter]::GetBytes([uint32]4444) + (PathCommandRaw 15 ([Text.Encoding]::Unicode.GetBytes('C:\dir')) @(0, 0))))
+    Assert-Eq ([BitConverter]::ToString($frame)) ('01-00-00-00-' + [BitConverter]::ToString([BitConverter]::GetBytes([uint32]4444)) + '-42-00-00-00') 'DeleteDirectory with no flags byte through the dispatch: [1][id][66]'
+    $frame = Agent-Reply ([byte[]]@(17, 0, 0, 0, 0))
+    Assert-Eq ([BitConverter]::ToString($frame)) '02-00-00-00-00-00-00-00' 'an unknown opcode still answers status 2'
 } finally {
     [IO.File]::SetAttributes($ro, [IO.FileAttributes]::Normal)
     $null = [IO.Directory]::Delete($dir, $true)
