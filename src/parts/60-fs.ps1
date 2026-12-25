@@ -1,16 +1,20 @@
-    # ── 60-fs.ps1 ─ the file manager: list, read, hash ────────────────────────────
+    # ── 60-fs.ps1 ─ the file manager: list, read, write, create, remove, hash ─────
     # PIA's Windows file layer on the bare NT API, logical drives only (no portable
     # devices): NtQueryDirectoryFile one entry at a time - a directory listed page by page,
-    # so one too big for a reply never has to fit one - NtReadFile, a streamed SHA-256.
-    # A failure answers [status 1][cause u32] with PIA's platform-independent cause
+    # so one too big for a reply never has to fit one - NtReadFile, NtWriteFile, a streamed
+    # SHA-256. A failure answers [status 1][cause u32] with PIA's platform-independent cause
     # codes - the agent classifies its own OS error, the panel never maps NTSTATUSes.
 
     # A failed command's reply: status 1 and the cause - the OS error's class when it is
     # one of the known ones, else the $site code of the call that failed.
     function Fs-Fail([uint32]$site, [int]$st) {
+        $cause = Fs-CauseOr $site $st
+        return ,(Join-Bytes @((U32Bytes 1), (U32Bytes $cause)))
+    }
+    function Fs-CauseOr([uint32]$site, [int]$st) {
         $cause = Fs-Cause $st
         if ($cause -eq 0) { $cause = $site }
-        return ,(Join-Bytes @((U32Bytes 1), (U32Bytes $cause)))
+        return $cause
     }
     function Fs-Cause([int]$st) {
         $u = [uint32]([int64]$st -band [int64]4294967295)
@@ -21,6 +25,8 @@
         if ($u -eq (Hx 'C000000E') -or $u -eq (Hx 'C00000C0') -or $u -eq (Hx 'C00002B6') -or $u -eq (Hx 'C000026E') -or $u -eq (Hx 'C0000013') -or $u -eq (Hx 'C000009D')) { return 69 }
         # NAME TOO LONG · NAME INVALID · PATH SYNTAX BAD
         if ($u -eq (Hx 'C0000106') -or $u -eq (Hx 'C0000033') -or $u -eq (Hx 'C000003B')) { return 59 }
+        if ($u -eq (Hx 'C0000101')) { return 88 }                                   # STATUS_DIRECTORY_NOT_EMPTY
+        if ($u -eq (Hx 'C00000BA')) { return 89 }                                   # STATUS_FILE_IS_A_DIRECTORY
         return 0
     }
     # A path off the wire: UTF-16 up to its NUL, slashes turned to backslashes. $null
@@ -236,7 +242,7 @@
                 $name = S16 $buf 94 $nb
                 if ($name -ne '.' -and $name -ne '..') {
                     $attr = RdU32 $buf 56
-                    return @{ name = (Slice $buf 94 $nb); dir = (($attr -band 16) -ne 0); drive = $false; type = 0; serial = [uint32]0; size = (RdU64 $buf 40); ctime = (RdU64 $buf 8); mtime = (RdU64 $buf 24); hidden = (($attr -band 2) -ne 0); system = (($attr -band 4) -ne 0); readonly = (($attr -band 1) -ne 0) }
+                    return @{ name = (Slice $buf 94 $nb); dir = (($attr -band 16) -ne 0); drive = $false; type = 0; serial = [uint32]0; size = (RdU64 $buf 40); ctime = (RdU64 $buf 8); mtime = (RdU64 $buf 24); hidden = (($attr -band 2) -ne 0); system = (($attr -band 4) -ne 0); readonly = (($attr -band 1) -ne 0); link = (($attr -band 1024) -ne 0) }
                 }
                 continue
             }
@@ -457,3 +463,275 @@
         $digest = [byte[]](@(GetProp $sha 'Hash')[0])
         return ,(Join-Bytes @((U32Bytes 0), $digest))
     }
+
+
+    # ── write / create / remove ──────────────────────────────────────────────────
+    # The PIC agent's write-side wire (WriteFile, CreateDirectory, DeleteDirectory,
+    # DeleteFile): the same layouts, the same refusals, the same cause codes.
+
+    # The path at $off and where its wide NUL ends ($next) - the write commands' limit is
+    # 2048 UTF-16 units, the PIC agent's. $null with $script:wireStatus = 59 when the path
+    # runs past it, 66 when the terminator never comes; an empty path is '' with $next set.
+    function Wire-PathEnd([byte[]]$f, [int]$off) {
+        $script:wireStatus = 0
+        $n = 0
+        $max = [int][Math]::Floor(($f.Length - $off) / 2)
+        while ($n -lt $max -and ([int]$f[($off + 2 * $n)] -ne 0 -or [int]$f[($off + 2 * $n + 1)] -ne 0)) { $n++ }
+        if ($n -ge $max) { $script:wireStatus = 66; return $null }
+        if ($n -ge 2048) { $script:wireStatus = 59; return $null }
+        return @{ path = (S16 $f $off (2 * $n)).Replace('/', '\'); next = ($off + (2 * $n) + 2) }
+    }
+
+    # A request that is a path and nothing else (CreateDirectory, DeleteFile): $null with
+    # $script:wireStatus = its cause when it is refused unread.
+    function Fs-ParsePathRequest([byte[]]$f, [int]$extra) {
+        $p = Wire-PathEnd $f 0
+        if ($null -eq $p) { return $null }
+        if ($p.path -eq '' -or ($p.next + $extra) -ne $f.Length) { $script:wireStatus = 66; return $null }
+        return $p
+    }
+
+    # WriteFile's request: [size u64][offset u64][mode u8][path][size bytes]. The mode
+    # carries the open flags Write 2 / Append 4 / Create 8 / Truncate 16 - every other bit
+    # is dropped. @{ size; offset; mode; path; next }, or $null with $script:wireStatus =
+    # the cause: 66 for a mode without Write or Append, a truncate without Write, with
+    # Append or at a non-zero offset, a size above 16 MiB (never clamped), an empty or
+    # unterminated path; 59 for a path too long. The caller checks size against the data.
+    function Fs-ParseWrite([byte[]]$f) {
+        if ($f.Length -lt 18) { $script:wireStatus = 66; return $null }
+        $size = RdU64 $f 0
+        $offset = RdU64 $f 8
+        $mode = ([int]$f[16] -band 0x1E)
+        $trunc = (($mode -band 0x10) -ne 0)
+        if (($mode -band 0x06) -eq 0) { $script:wireStatus = 66; return $null }
+        if ($trunc -and (($mode -band 0x02) -eq 0 -or ($mode -band 0x04) -ne 0 -or $offset -ne 0)) { $script:wireStatus = 66; return $null }
+        if ($size -gt 16777216) { $script:wireStatus = 66; return $null }
+        $p = Wire-PathEnd $f 17
+        if ($null -eq $p) { return $null }
+        if ($p.path -eq '' -or ([uint64]($f.Length - $p.next)) -ne $size) { $script:wireStatus = 66; return $null }
+        return @{ size = $size; offset = $offset; mode = $mode; path = $p.path; next = $p.next }
+    }
+
+    # WriteFile: one chunk of an upload. The file is opened per chunk - created or truncated
+    # as the mode says - written at the absolute offset (the append flag writes at the end
+    # instead), and the count written is the reply [status 0][bytesWritten u64]. A chunk of
+    # no data is how an empty file is made. Causes: 50 open, 53 write, and the OS's own.
+    function Fs-Write([byte[]]$f) {
+        $req = Fs-ParseWrite $f
+        if ($null -eq $req) { return (Fs-Fail $script:wireStatus 0) }
+        # write: FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE; append: FILE_APPEND_DATA
+        # | SYNCHRONIZE, never FILE_WRITE_DATA. A writing open shares reading only, like the
+        # PIC agent's: a file another process writes is refused, never truncated under it.
+        # FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
+        $access = [uint32]1048706
+        if (($req.mode -band 0x04) -ne 0) { $access = [uint32]1048580 }
+        $disp = [uint32]1
+        if (($req.mode -band 0x08) -ne 0) {
+            $disp = [uint32]3
+            if (($req.mode -band 0x10) -ne 0) { $disp = [uint32]5 }
+        } elseif (($req.mode -band 0x10) -ne 0) { $disp = [uint32]4 }
+        $h = Fs-Open $req.path $access 1 $disp 96
+        if (-not $h) { return (Fs-Fail 50 $script:fsStatus) }
+        $written = [uint64]0
+        $st = 0
+        if ($req.size -gt 0) {
+            $data = Slice $f $req.next ([int]$req.size)
+            $iosb = New-Iosb
+            $zero = [IntPtr]::Zero
+            # every write but an append carries its own byte offset
+            $posp = [IntPtr]::Zero
+            if (($req.mode -band 0x04) -eq 0) {
+                $posp = MemAlloc 8
+                MemWrBytes $posp 0 (U64Bytes $req.offset)
+            }
+            $st = [int](Nc $K.wrf @([IntPtr]$h, [IntPtr]$zero, [IntPtr]$zero, [IntPtr]$zero, [byte[]]$iosb, [byte[]]$data, [uint32]$data.Length, [IntPtr]$posp, [IntPtr]$zero))
+            if ($st -eq 0) { $written = Iosb-Info $iosb }
+            if ($posp -ne [IntPtr]::Zero) { MemFree $posp }
+        }
+        Nt-Close $h
+        if ($st -lt 0) { return (Fs-Fail 53 $st) }
+        return ,(Join-Bytes @((U32Bytes 0), (U64Bytes $written)))
+    }
+
+    # CreateDirectory: the one directory named - a missing parent is not made, one already
+    # there is a success (FILE_OPEN_IF). Causes: 54, and the OS's own.
+    function Fs-Mkdir([byte[]]$f) {
+        $p = Fs-ParsePathRequest $f 0
+        if ($null -eq $p) { return (Fs-Fail $script:wireStatus 0) }
+        $h = Fs-Open $p.path 1048577 7 3 33
+        if (-not $h) { return (Fs-Fail 54 $script:fsStatus) }
+        Nt-Close $h
+        return ,(Bare 0)
+    }
+
+    # The file attributes of $path itself - a link included, never its target - or -1 with
+    # $script:fsStatus = the NTSTATUS. Opened with neither FILE_DIRECTORY_FILE nor
+    # FILE_NON_DIRECTORY_FILE, so a file, a directory and a link all answer.
+    function Fs-Attributes([string]$path) {
+        $h = Fs-Open $path 1048704 7 1 2097184
+        if (-not $h) { return -1 }
+        $iosb = New-Iosb
+        $buf = New-Object 'byte[]' 8
+        $st = [int](Nc $K.qif @([IntPtr]$h, [byte[]]$iosb, [byte[]]$buf, [uint32]8, [int]35))
+        Nt-Close $h
+        if ($st -lt 0) { $script:fsStatus = $st; return -1 }
+        return [int](RdU32 $buf 0)
+    }
+
+    # Removes a file or a link by opening it for deletion and closing it - the close is
+    # the deletion. $options carries FILE_NON_DIRECTORY_FILE for a file (a link opened as
+    # the reparse point itself) or FILE_DIRECTORY_FILE for a directory or a junction. The
+    # NTSTATUS, 0 when gone.
+    function Fs-DeleteOnClose([string]$path, [uint32]$options) {
+        $h = Fs-Open $path 1114112 7 1 ([uint32]0x1000 -bor [uint32]0x200000 -bor [uint32]0x20 -bor $options)
+        if (-not $h) { return $script:fsStatus }
+        Nt-Close $h
+        return 0
+    }
+
+    # DeleteFile: a link goes as the link, a directory is refused unread (89), a read-only
+    # file is refused with its attribute untouched. Causes: 51, and the OS's own.
+    function Fs-Rmfile([byte[]]$f) {
+        $p = Fs-ParsePathRequest $f 0
+        if ($null -eq $p) { return (Fs-Fail $script:wireStatus 0) }
+        $st = Fs-DeleteOnClose $p.path 0x40
+        if ($st -eq 0) { return ,(Bare 0) }
+        # a link to a directory opens as the reparse point, not as a file: take it as a link
+        if ((Fs-Cause $st) -eq 89) {
+            $attr = Fs-Attributes $p.path
+            if ($attr -ge 0 -and ($attr -band 1024) -ne 0 -and (Fs-DeleteOnClose $p.path 0x1) -eq 0) { return ,(Bare 0) }
+        }
+        return (Fs-Fail 51 $st)
+    }
+
+    # A root no recursive remove accepts: a filesystem root (`\`, `C:\`, `C:`,
+    # `\\server\share`, `\\?\C:\`, `\\?\UNC\server\share`, `\\?\Volume{..}\`), a drive-relative
+    # path (`C:dir`), or any path with a `.` or `..` component. Nothing is touched then.
+    function Fs-IsRefusedRoot([string]$path) {
+        if ($path -eq '') { return $true }
+        $parts = $path.Split([char]'\')
+        foreach ($part in $parts) { if ($part -eq '.' -or $part -eq '..') { return $true } }
+        $t = $path
+        while ($t.Length -gt 1 -and $t.EndsWith('\')) { $t = $t.Substring(0, $t.Length - 1) }
+        if ($t -eq '\') { return $true }
+        if ($t.Length -gt 2 -and $t[1] -eq ':' -and $t[2] -ne '\') { return $true }
+        if (Fs-IsDriveForm $t) { return $true }
+        # the NT spellings name the same roots: skip the prefix and judge the rest alike
+        if ($t.StartsWith('\\?\') -or $t.StartsWith('\\.\')) {
+            $bare = $t.Substring(4)
+            if ($bare -eq '\' -or (Fs-IsDriveForm $bare)) { return $true }
+            if ($bare.StartsWith('Volume{') -and $bare.IndexOf('\') -lt 0) { return $true }
+            if ($bare.StartsWith('UNC\')) { return (Fs-IsShareRoot $bare.Substring(4)) }
+            return $false
+        }
+        if ($t.StartsWith('\\')) { return (Fs-IsShareRoot $t.Substring(2)) }
+        return $false
+    }
+    # `server\share` and nothing after the share name; `server` alone is no share.
+    function Fs-IsShareRoot([string]$share) {
+        $p = $share.Split([char]'\')
+        return ($p.Length -eq 2 -and $p[0] -ne '' -and $p[1] -ne '')
+    }
+    function Fs-IsDriveForm([string]$path) {
+        if ($path.Length -lt 2 -or $path[1] -ne ':') { return $false }
+        return ($path.Length -eq 2 -or $path.Length -eq 3)
+    }
+
+    # Every entry of $dir, read to the end through a listing of its own (never the panel's
+    # table: a remove must not evict a listing the operator is paging through), its handle
+    # closed before anything inside is removed. $null with $script:fsStatus = the NTSTATUS.
+    function Fs-Entries([string]$dir) {
+        $script:fsStatus = 0
+        $h = Fs-Open $dir 1048577 7 1 33
+        if (-not $h) { return $null }
+        $ls = @{ id = [uint64]0; h = $h; roots = $null; idx = 0; max = [uint32]0; used = [uint64]0; restart = [byte]1; buf = (New-Object 'byte[]' 4096); fail = 0; done = $false }
+        $entries = New-Object 'System.Collections.ArrayList'
+        while ($true) {
+            $e = Fs-ListingNext $ls
+            if ($null -eq $e) { break }
+            $null = $entries.Add($e)
+        }
+        $st = $ls.fail
+        Nt-Close $h
+        if ($st -ne 0) { $script:fsStatus = $st; return $null }
+        return ,$entries
+    }
+
+    # One entry of a directory whose own level is $depth (the root's is 0): a link goes as the
+    # link (its target is never entered), a file is deleted, a directory is walked and then
+    # removed while its parent is inside the depth cap, past it only removed when empty. A
+    # directory that cannot be listed is left whole and counted failed. A name the DOS path
+    # rules cannot carry (a trailing dot or space) is left alone rather than resolved to its
+    # neighbour. The counts live in $script:treeDeleted / $script:treeFailed.
+    function Fs-TreeTake([string]$parent, $e, [int]$depth) {
+        $name = S16 $e.name 0 $e.name.Length
+        if ($name -eq '' -or $name.EndsWith('.') -or $name.EndsWith(' ')) { $script:treeFailed = $script:treeFailed + 1; return }
+        $child = $parent + '\' + $name
+        if ($e.link) {
+            $form = [uint32]0x40
+            if ($e.dir) { $form = [uint32]0x1 }
+            Fs-Count (Fs-DeleteOnClose $child $form)
+            return
+        }
+        if (-not $e.dir) { Fs-Count (Fs-DeleteOnClose $child 0x40); return }
+        if ($depth -lt 16) {
+            $entries = Fs-Entries $child
+            if ($null -eq $entries) { $script:treeFailed = $script:treeFailed + 1; return }
+            foreach ($sub in $entries) { Fs-TreeTake $child $sub ($depth + 1) }
+        }
+        Fs-Count (Fs-DeleteOnClose $child 0x1)
+    }
+    function Fs-Count([int]$st) {
+        if ($st -eq 0) { $script:treeDeleted = $script:treeDeleted + 1 }
+        else { $script:treeFailed = $script:treeFailed + 1 }
+    }
+
+    # DeleteDirectory: [path][flags u8], flags bit 0 takes the whole tree, otherwise only an
+    # empty directory goes. The counts are the entries beneath the root - the root itself is
+    # not one; a root that is a link is the one entry taken. The reply is
+    # [status 0][entriesDeleted u32][failedEntries u32]; a root left standing answers
+    # [status 1][cause][entriesDeleted][failedEntries] - the cause between the status and the
+    # counts. A refused root answers [1][66][0][0].
+    function Fs-Rmdir([byte[]]$f) {
+        $p = Fs-ParsePathRequest $f 1
+        if ($null -eq $p) { return (Fs-Fail $script:wireStatus 0) }
+        $script:treeDeleted = [uint32]0
+        $script:treeFailed = [uint32]0
+        $cause = 66
+        if (-not (Fs-IsRefusedRoot $p.path)) {
+            $cause = 0
+            $target = $p.path
+            while ($target.Length -gt 1 -and $target.EndsWith('\')) { $target = $target.Substring(0, $target.Length - 1) }
+            $isLink = $false
+            $attr = Fs-Attributes $target
+            if ($attr -ge 0) { $isLink = (($attr -band 1024) -ne 0) }
+            if ($isLink) {
+                # the link's own shape: a directory link opens as a directory, a file link as a file
+                $form = [uint32]0x1
+                if (($attr -band 16) -eq 0) { $form = [uint32]0x40 }
+                $st = Fs-DeleteOnClose $target $form
+                if ($st -eq 0) { $script:treeDeleted = [uint32]1 }
+                else { $cause = (Fs-CauseOr 55 $st) }
+            } else {
+                if (([int]$f[$p.next] -band 1) -ne 0) {
+                    $entries = Fs-Entries $target
+                    if ($null -eq $entries) { $cause = (Fs-CauseOr 55 $script:fsStatus) }
+                    else { foreach ($e in $entries) { Fs-TreeTake $target $e 0 } }
+                }
+                # whatever the walk could not remove is still here: the root stays with it
+                if ($cause -eq 0) {
+                    $st = Fs-DeleteOnClose $target 0x1
+                    if ($st -ne 0) { $cause = (Fs-CauseOr 55 $st) }
+                }
+            }
+        }
+        $all = New-Object 'System.Collections.ArrayList'
+        $status = [uint32]1
+        if ($cause -eq 0) { $status = [uint32]0 }
+        $null = $all.Add((U32Bytes $status))
+        if ($cause -ne 0) { $null = $all.Add((U32Bytes ([uint32]$cause))) }
+        $null = $all.Add((U32Bytes $script:treeDeleted))
+        $null = $all.Add((U32Bytes $script:treeFailed))
+        return ,(Join-Bytes $all)
+    }
+
