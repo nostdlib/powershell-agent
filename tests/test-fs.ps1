@@ -658,7 +658,7 @@ try {
 
     $made = Join-Path $dir 'made'
     $r = Fs-Mkdir (MkdirCommand $made)
-    Assert-Eq (Verdict $r) '0/0' 'CreateDirectory: status 0'
+    Assert-Eq (Status $r) 0 'CreateDirectory: status 0'
     Assert-Eq ([IO.Directory]::Exists($made)) $true '...the directory is there'
     Assert-Eq (Status (Fs-Mkdir (MkdirCommand $made))) 0 'a directory that is already there is a success'
     Assert-Eq (Status (Fs-Mkdir (MkdirCommand ($made + '\')))) 0 '...trailing separator included'
