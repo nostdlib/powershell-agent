@@ -647,7 +647,8 @@ try {
     Assert-Eq ('{0}/{1}' -f (Status $r), [BitConverter]::ToUInt64($r, 4)) '0/0' 'WriteFile: a chunk of no data is a success'
     Assert-Eq ([IO.File]::ReadAllBytes((Join-Path $dir 'empty.bin'))).Length 0 '...that made an empty file'
     $frame = Agent-Reply ([byte[]](@(13) + [BitConverter]::GetBytes([uint32]4242) + (WriteCommand (Join-Path $dir 'wired.bin') 0 $first ([Text.Encoding]::ASCII.GetBytes('ok')))))
-    Assert-Eq ([BitConverter]::ToString($frame)) '00-00-00-00-A2-10-00-00-02-00-00-00-00-00-00-00' 'WriteFile through the dispatch: [status 0][corrId][bytesWritten 2]'
+    # the id as the bytes the test itself wrote, never a hand conversion
+    Assert-Eq ([BitConverter]::ToString($frame)) ('00-00-00-00-' + [BitConverter]::ToString([BitConverter]::GetBytes([uint32]4242)) + '-02-00-00-00-00-00-00-00') 'WriteFile through the dispatch: [status 0][corrId][bytesWritten 2]'
     $r = Fs-Write (WriteCommand (Join-Path $dir 'no-such-dir\file.bin') 0 $first $one)
     Assert-Eq (Verdict $r) '1/68' 'WriteFile: a write into a missing directory'
     $r = Fs-Write (WriteCommand $dir 0 $first $one)
@@ -732,12 +733,12 @@ try {
     $gone = Join-Path $dir 'gone.txt'
     [IO.File]::WriteAllText($gone, 'g')
     $frame = Agent-Reply ([byte[]](@(16) + [BitConverter]::GetBytes([uint32]4343) + (RmfileCommand $gone)))
-    Assert-Eq ([BitConverter]::ToString($frame)) '00-00-00-00-EF-10-00-00' 'DeleteFile through the dispatch: the bare status word with its id'
+    Assert-Eq ([BitConverter]::ToString($frame)) ('00-00-00-00-' + [BitConverter]::ToString([BitConverter]::GetBytes([uint32]4343))) 'DeleteFile through the dispatch: the bare status word with its id'
     Assert-Eq ([IO.File]::Exists($gone)) $false '...and the file is gone'
     Assert-Eq (Verdict (Fs-Rmfile (RmfileCommand (Join-Path $dir 'nope.txt')))) '1/68' 'DeleteFile of a missing file'
     Assert-Eq (Verdict (Fs-Rmfile (RmfileCommand $dir))) '1/89' 'DeleteFile of a directory'
     $frame = Agent-Reply ([byte[]](@(15) + [BitConverter]::GetBytes([uint32]4444) + (PathCommandRaw 15 ([Text.Encoding]::Unicode.GetBytes('C:\dir')) @(0, 0))))
-    Assert-Eq ([BitConverter]::ToString($frame)) '01-00-00-00-5C-11-00-00-42-00-00-00' 'DeleteDirectory with no flags byte through the dispatch: [1][id][66]'
+    Assert-Eq ([BitConverter]::ToString($frame)) ('01-00-00-00-' + [BitConverter]::ToString([BitConverter]::GetBytes([uint32]4444)) + '-42-00-00-00') 'DeleteDirectory with no flags byte through the dispatch: [1][id][66]'
     $frame = Agent-Reply ([byte[]]@(17, 0, 0, 0, 0))
     Assert-Eq ([BitConverter]::ToString($frame)) '02-00-00-00-00-00-00-00' 'an unknown opcode still answers status 2'
 } finally {
